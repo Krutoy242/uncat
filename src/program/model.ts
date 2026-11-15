@@ -157,6 +157,7 @@ export class OutputFile extends Data.Class<{
 
 export class Report extends Data.Class<{
   readonly mode: string
+  readonly skeleton: string
   readonly outputs: ReadonlyArray<OutputFile>
   readonly chunks: ReadonlyArray<Chunk>
   readonly diagnostics: ReadonlyArray<Diagnostic>
@@ -169,6 +170,7 @@ export class Report extends Data.Class<{
 
 export class Outcome extends Data.Class<{
   readonly text: string
+  readonly skeleton: string
   readonly report: Report
   readonly toStdout: boolean
 }> {}
@@ -185,7 +187,7 @@ export class Signal extends Data.Class<{
 
 export class Presenter extends Data.Class<{
   readonly name: string
-  readonly auto: () => boolean
+  readonly auto: (settings?: Readonly<Record<string, unknown>>) => boolean
   readonly present: (outcome: Outcome) => Effect.Effect<void>
 }> {}
 

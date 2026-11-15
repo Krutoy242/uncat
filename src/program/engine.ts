@@ -475,9 +475,5 @@ export const render = (
     })
   }
 
-  return Effect.flatMap(program.tree(root, attested), (custom) =>
-    custom === undefined
-      ? Effect.map(expansionOf(root, 'inline'), (rendered) => rendered.text)
-      : Effect.succeed(custom),
-  )
+  return Effect.map(expansionOf(root, 'inline'), (rendered) => rendered.text)
 }

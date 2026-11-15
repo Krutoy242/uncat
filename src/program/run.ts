@@ -70,10 +70,13 @@ const resolveSettings = Effect.fnUntraced(function* (program: Program, given: Re
   return Object.fromEntries(entries)
 })
 
-const choose = (program: Program, name: unknown): Effect.Effect<Presenter, Fault> => {
+const choose = (program: Program, settings: Readonly<Record<string, unknown>>): Effect.Effect<Presenter, Fault> => {
   const all = [...program.presenters, raw]
+  const name = settings['mode']
   const chosen =
-    name === 'auto' ? all.find((presenter) => presenter.auto()) : all.find((presenter) => presenter.name === name)
+    name === 'auto'
+      ? (all.find((presenter) => presenter.auto(settings)) ?? raw)
+      : all.find((presenter) => presenter.name === name)
   return chosen === undefined
     ? Effect.fail(
         fault(
@@ -147,7 +150,7 @@ export const run: (program: Program, request: Request) => Effect.Effect<Outcome,
 ) {
   const started = yield* Clock.currentTimeMillis
   const settings = yield* resolveSettings(program, request.settings)
-  const presenter = yield* choose(program, settings['mode'])
+  const presenter = yield* choose(program, settings)
   const root = process.cwd()
   const frame = new Ambient.Frame({
     correlationId: 'u',
@@ -173,7 +176,10 @@ export const run: (program: Program, request: Request) => Effect.Effect<Outcome,
       )
       const attested = yield* program.attest(input.text)
       const tree = yield* expand(program, input.text)
-      const rendered = yield* render(program, tree, attested)
+      const [rendered, skeleton] = yield* Effect.all([
+        render(program, tree, attested),
+        program.tree(tree, attested),
+      ])
       const text = yield* program.finalize(rendered)
       const written = input.target === undefined ? [] : yield* persist(program, text, input.target)
       const chunks =
@@ -189,6 +195,7 @@ export const run: (program: Program, request: Request) => Effect.Effect<Outcome,
       const elapsedMs = (yield* Clock.currentTimeMillis) - started
       const report = new Report({
         mode: request.present ? presenter.name : 'silent',
+        skeleton,
         outputs: written.map(([file]) => file),
         chunks,
         diagnostics: diagnostics(tree),
@@ -207,10 +214,10 @@ export const run: (program: Program, request: Request) => Effect.Effect<Outcome,
           detail: `${elapsedMs}`,
         }),
       )
-      return new Outcome({ text, report, toStdout: input.target === undefined })
+      return new Outcome({ text, skeleton, report, toStdout: input.target === undefined })
     }).pipe(Ambient.within({ scope: input.scope, lineage: input.identity === '' ? [] : [input.identity] }))
   }).pipe(Effect.provideService(Ambient.Current, frame))
-  if (request.present) yield* presenter.present(outcome)
+  if (request.present) yield* presenter.present(outcome).pipe(Effect.provideService(Ambient.Current, frame))
   return outcome
 })
 

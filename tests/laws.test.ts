@@ -9,7 +9,7 @@ import { assert, describe, expect, it } from '@effect/vitest'
 import { Arbitrary, Effect, Exit, Schema } from 'effect'
 import * as mr from 'multi-integer-range'
 import { discoveredFeatures } from 'virtual:ahead-features'
-import { recognize } from '../src/program/engine.ts'
+import { expand, recognize, render } from '../src/program/engine.ts'
 import { applicable, decode, encode, print, syntaxOf } from '../src/program/grammar.ts'
 import { Source } from '../src/program/model.ts'
 import { verdict, whole } from '../src/program/program.ts'
@@ -404,6 +404,19 @@ describe('expansion over a scratch project', () => {
   it.live('host-language code blocks survive verbatim', () =>
     scenario(({ root, text, fenced }) =>
       Effect.map(expandText(text), (output) => fenced.every((block) => output.includes(block))).pipe(within(root)),
+    ),
+  )
+
+  it.live('computing the skeleton never alters the rendered text', () =>
+    scenario(({ root, text }) =>
+      Effect.gen(function* () {
+        const attested = yield* program.attest(text)
+        const tree = yield* expand(program, text)
+        const rendered = yield* render(program, tree, attested)
+        const skeleton = yield* program.tree(tree, attested)
+        const secondRender = yield* render(program, tree, attested)
+        return rendered === secondRender && (rendered.trim() === '' || skeleton.length > 0)
+      }).pipe(within(root)),
     ),
   )
 

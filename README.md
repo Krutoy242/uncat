@@ -88,8 +88,8 @@ echo @file.txt | uncat        # → stdout
 **Interface**
 
 - Full feature parity between CLI and API
-- Ghost mode (`-g`, `--ghost`): preview expansion hierarchy replacing file payloads with stats (line/char count)
-- Output modes (`--mode`): HUD (for users), raw (`stdin`/`stdout` pipe), JSON (for AI agents) — chosen automatically from the terminal and agent environment
+- Ghost mode (`-g`, `--ghost`): present parallel expansion hierarchy replacing file payloads with stats (line/char count)
+- Output modes (`--mode`): HUD (for users), ghost (`-g`), raw (`stdin`/`stdout` pipe), JSON (for AI agents) — chosen automatically from the terminal, flags, and agent environment
 - Non-piped output provides meta information like total size, total line/char count, from-to line/char positions of every located block
 - Actionable errors with fuzzy path suggestions
 
@@ -99,7 +99,7 @@ echo @file.txt | uncat        # → stdout
 import { expand, run, uncat } from 'uncat'
 
 const text = await expand('Summarize @README.md', { aggressive: true })
-const outcome = await uncat({ input: 'prompt.md', settings: { ghost: true } })
+const { text: full, skeleton } = await uncat({ input: 'prompt.md' })
 const effect = run({ text: '@src/', settings: { depth: 2 } }) // Effect<Outcome, Fault>
 ```
 

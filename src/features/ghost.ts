@@ -1,18 +1,30 @@
 /*
- * Ghost mode that renders the recursive expansion hierarchy as a nested XML
- * tree with tabs, replacing every prose payload chunk with a metadata tag.
+ * Parallel skeleton projection that renders the recursive expansion hierarchy
+ * as a compact XML tree with line and character counts alongside full output.
  */
 import { Effect } from 'effect'
 import { MagicString } from 'magic-string'
 import * as mr from 'multi-integer-range'
 import { Lines, collapse, merge, visit } from '../program/engine.ts'
-import { Attestation, Branch, Expansion, Occurrence, Payload, Source, flag } from '../program/model.ts'
+import {
+  Attestation,
+  Branch,
+  Expansion,
+  Occurrence,
+  Outcome,
+  Payload,
+  Presenter,
+  Source,
+  flag,
+} from '../program/model.ts'
 import { Feature, Program, defineFeature, whole } from '../program/program.ts'
 
+const NAME = 'ghost'
+
 const ghost = flag({
-  key: 'ghost',
+  key: NAME,
   alias: 'g',
-  description: 'Keep the hierarchy but replace payloads with their sizes',
+  description: 'Present the compact skeleton tree while keeping full expansion',
 })
 
 const indent = (text: string): string =>
@@ -55,6 +67,21 @@ const leafText = (source: Source, children: Expansion | undefined): string => {
   return sliceWindow(lines, code, source.extent, 0, children.text.length)
 }
 
+const statsPayload = (program: Program, source: Source, body: string): Effect.Effect<Payload> =>
+  Effect.map(
+    program.payload(source, ''),
+    (payload) =>
+      new Payload({
+        attrs: [
+          ...payload.attrs,
+          ['line-count', String(body === '' ? 0 : body.replace(/\n$/, '').split('\n').length)],
+          ['char-count', String(body.length)],
+        ],
+        body: '',
+        hidden: body.length,
+      }),
+  )
+
 const renderGhost = (
   program: Program,
   root: Expansion,
@@ -83,7 +110,7 @@ const renderGhost = (
       text: trimmed,
       extent: whole,
     })
-    return Effect.map(program.payload(source, trimmed), (payload) => [program.envelope(source, payload)])
+    return Effect.map(statsPayload(program, source, trimmed), (payload) => [program.envelope(source, payload)])
   }
 
   const renderBranch = (branch: Branch, enveloped: boolean): Effect.Effect<ReadonlyArray<string>> =>
@@ -107,7 +134,7 @@ const renderGhost = (
         const nested = yield* itemsOf(new Expansion({ ...children, window: target.extent }))
         return [program.envelope(target, new Payload({ attrs: [], body: indent(nested.join('\n')), hidden: 0 }))]
       }
-      const payload = yield* program.payload(target, leafText(target, children))
+      const payload = yield* statsPayload(program, target, leafText(target, children))
       return [program.envelope(target, payload)]
     })
 
@@ -135,26 +162,35 @@ const renderGhost = (
   return Effect.map(itemsOf(root), (items) => items.join('\n'))
 }
 
+const writeLine = (stream: NodeJS.WriteStream, text: string): void => {
+  if (text !== '') stream.write(text.endsWith('\n') ? text : `${text}\n`)
+}
+
+const presentGhost = (outcome: Outcome): Effect.Effect<void> =>
+  Effect.sync(() => {
+    if (outcome.toStdout) {
+      writeLine(process.stdout, outcome.text)
+      writeLine(process.stderr, outcome.skeleton)
+    } else {
+      writeLine(process.stdout, outcome.skeleton)
+    }
+    for (const diagnostic of outcome.report.diagnostics) {
+      process.stderr.write(`uncat: ${diagnostic.message}${diagnostic.hint === '' ? '' : ` (${diagnostic.hint})`}\n`)
+    }
+  })
+
 export const feature: Feature = defineFeature({
-  name: 'ghost',
+  name: NAME,
   refine: (self, base) => ({
     settings: [...base.settings, ghost],
-    tree: (root, attested) =>
-      Effect.flatMap(ghost.read, (on) => (on ? renderGhost(self, root, attested) : base.tree(root, attested))),
-    payload: (source, body) =>
-      Effect.flatMap(ghost.read, (on) =>
-        on
-          ? Effect.succeed(
-              new Payload({
-                attrs: [
-                  ['line-count', String(body === '' ? 0 : body.replace(/\n$/, '').split('\n').length)],
-                  ['char-count', String(body.length)],
-                ],
-                body: '',
-                hidden: body.length,
-              }),
-            )
-          : base.payload(source, body),
-      ),
+    tree: (root, attested) => renderGhost(self, root, attested),
+    presenters: [
+      new Presenter({
+        name: NAME,
+        auto: (settings) => settings?.[NAME] === true,
+        present: presentGhost,
+      }),
+      ...base.presenters,
+    ],
   }),
 })
