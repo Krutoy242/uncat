@@ -3,7 +3,7 @@
  * a value that is also its own type, so contracts travel between independently
  * written modules without separate type declarations or duplication.
  */
-import { Data, Effect, Schema } from 'effect'
+import { Data, Effect, Schema, SchemaGetter } from 'effect'
 import * as mr from 'multi-integer-range'
 import { Ahead, Ambient } from '../kernel/index.ts'
 
@@ -135,6 +135,7 @@ export class Chunk extends Data.Class<{
   readonly tag: string
   readonly label: string
   readonly identity: string
+  readonly reference: boolean
   readonly file: string
   readonly from: Position
   readonly to: Position
@@ -170,10 +171,13 @@ export class Report extends Data.Class<{
 
 export class Outcome extends Data.Class<{
   readonly text: string
-  readonly skeleton: string
   readonly report: Report
   readonly toStdout: boolean
-}> {}
+}> {
+  get skeleton(): string {
+    return this.report.skeleton
+  }
+}
 
 export class Signal extends Data.Class<{
   readonly kind: 'begin' | 'open' | 'close' | 'fault' | 'write' | 'end'
@@ -187,27 +191,35 @@ export class Signal extends Data.Class<{
 
 export class Presenter extends Data.Class<{
   readonly name: string
+  readonly skeleton: boolean
   readonly auto: (settings?: Readonly<Record<string, unknown>>) => boolean
   readonly present: (outcome: Outcome) => Effect.Effect<void>
 }> {}
 
 export class Setting<out A> {
   readonly key: string
-  readonly kind: 'flag' | 'value'
+  readonly kind: 'flag' | 'count' | 'value'
   readonly description: string
   readonly alias: string
   readonly placeholder: string
   readonly codec: Schema.Codec<A, unknown>
   readonly fallback: A
+  readonly cli: {
+    readonly type: BooleanConstructor | readonly [BooleanConstructor] | ReturnType<typeof Schema.toStandardSchemaV1>
+  }
   readonly read: Effect.Effect<A>
+
   constructor(spec: {
     readonly key: string
-    readonly kind: 'flag' | 'value'
+    readonly kind: 'flag' | 'count' | 'value'
     readonly description: string
     readonly alias?: string
     readonly placeholder?: string
     readonly codec: Schema.Codec<A, unknown>
     readonly fallback: A
+    readonly cli: {
+      readonly type: BooleanConstructor | readonly [BooleanConstructor] | ReturnType<typeof Schema.toStandardSchemaV1>
+    }
   }) {
     this.key = spec.key
     this.kind = spec.kind
@@ -216,6 +228,7 @@ export class Setting<out A> {
     this.placeholder = spec.placeholder ?? ''
     this.codec = spec.codec
     this.fallback = spec.fallback
+    this.cli = spec.cli
     const guard = Schema.decodeUnknownSync(Schema.toType(spec.codec))
     this.read = Effect.map(Ambient.Current, (frame) => {
       const raw = frame.settings[spec.key]
@@ -230,7 +243,38 @@ export const flag = (spec: {
   readonly description: string
   readonly alias?: string
   readonly fallback?: boolean
-}): Setting<boolean> => new Setting({ ...spec, kind: 'flag', codec: Schema.Boolean, fallback: spec.fallback ?? false })
+}): Setting<boolean> =>
+  new Setting({
+    ...spec,
+    kind: 'flag',
+    codec: Schema.Boolean,
+    fallback: spec.fallback ?? false,
+    cli: { type: Boolean },
+  })
+
+const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
+
+const countCodec = Schema.Union([Count, Schema.Boolean, Schema.Array(Schema.Boolean)]).pipe(
+  Schema.decodeTo(Count, {
+    decode: SchemaGetter.transform((v: number | boolean | ReadonlyArray<boolean>) =>
+      typeof v === 'number' ? v : typeof v === 'boolean' ? Number(v) : v.length - v.lastIndexOf(false) - 1,
+    ),
+    encode: SchemaGetter.transform((v: number) => v),
+  }),
+)
+
+export const count = (spec: {
+  readonly key: string
+  readonly description: string
+  readonly alias?: string
+}): Setting<number> =>
+  new Setting({
+    ...spec,
+    kind: 'count',
+    codec: countCodec,
+    fallback: 0,
+    cli: { type: [Boolean] as const },
+  })
 
 export const value = <A>(spec: {
   readonly key: string
@@ -239,4 +283,9 @@ export const value = <A>(spec: {
   readonly placeholder?: string
   readonly codec: Schema.Codec<A, string>
   readonly fallback: A
-}): Setting<A> => new Setting({ ...spec, kind: 'value' })
+}): Setting<A> =>
+  new Setting({
+    ...spec,
+    kind: 'value',
+    cli: { type: Schema.toStandardSchemaV1(spec.codec) },
+  })

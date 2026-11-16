@@ -28,7 +28,7 @@ export const within =
           root,
           depth: 0,
           lineage: [],
-          settings: { ...defaults, depth: 2, shell: false, mode: 'raw', ...settings },
+          settings: { ...defaults, mode: 'raw', ...settings },
         }),
       ),
     )

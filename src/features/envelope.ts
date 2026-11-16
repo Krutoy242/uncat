@@ -129,6 +129,7 @@ export const feature: Feature = defineFeature({
               tag: block.tag,
               label: block.attrs.get('path') ?? block.attrs.get('cmd') ?? block.tag,
               identity: block.attrs.has('ref') ? '' : (identity('', block) ?? ''),
+              reference: block.attrs.has('ref'),
               file: '',
               from: position(lines, block.start),
               to: position(lines, Math.max(block.start, block.end - 1)),

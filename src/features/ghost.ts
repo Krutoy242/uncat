@@ -1,6 +1,7 @@
 /*
- * Parallel skeleton projection that renders the recursive expansion hierarchy
- * as a compact XML tree with line and character counts alongside full output.
+ * Counted skeleton projection and presenter that renders the expansion
+ * hierarchy through the active envelope, replacing payloads with line and
+ * character counts and revealing prose one level deeper per repetition.
  */
 import { Effect } from 'effect'
 import { MagicString } from 'magic-string'
@@ -15,16 +16,16 @@ import {
   Payload,
   Presenter,
   Source,
-  flag,
+  count,
 } from '../program/model.ts'
 import { Feature, Program, defineFeature, whole } from '../program/program.ts'
 
 const NAME = 'ghost'
 
-const ghost = flag({
+const ghost = count({
   key: NAME,
   alias: 'g',
-  description: 'Present the compact skeleton tree while keeping full expansion',
+  description: 'Present the skeleton instead of payloads; repeat (-gg, -ggg) to reveal prose one level deeper',
 })
 
 const indent = (text: string): string =>
@@ -86,6 +87,7 @@ const renderGhost = (
   program: Program,
   root: Expansion,
   attested: ReadonlyArray<Attestation>,
+  reveal: number,
 ): Effect.Effect<string> => {
   const occurrences: Array<Occurrence> = []
   const members = new Map<string, Array<Branch>>()
@@ -97,9 +99,10 @@ const renderGhost = (
   const plan = program.plan(occurrences, attested)
   const claimed = new Set<string>()
 
-  const textTag = (raw: string): Effect.Effect<ReadonlyArray<string>> => {
-    const trimmed = raw.replace(/^\n+|\n+$/g, '')
+  const textTag = (raw: string, level: number): Effect.Effect<ReadonlyArray<string>> => {
+    const trimmed = level === 0 ? raw.replace(/^\n/, '').replace(/\n$/, '') : raw.replace(/^\n+|\n+$/g, '')
     if (trimmed.trim() === '') return Effect.succeed([])
+    if (level === 0) return Effect.succeed([trimmed])
     const source = new Source({
       tag: 'text',
       attrs: [],
@@ -110,35 +113,62 @@ const renderGhost = (
       text: trimmed,
       extent: whole,
     })
-    return Effect.map(statsPayload(program, source, trimmed), (payload) => [program.envelope(source, payload)])
+    return level < reveal
+      ? Effect.flatMap(program.payload(source, trimmed), (payload) =>
+          payload.hidden === 0
+            ? Effect.succeed([payload.body])
+            : Effect.map(statsPayload(program, source, trimmed), (stats) => [program.envelope(source, stats)]),
+        )
+      : Effect.map(statsPayload(program, source, trimmed), (payload) => [program.envelope(source, payload)])
   }
 
-  const renderBranch = (branch: Branch, enveloped: boolean): Effect.Effect<ReadonlyArray<string>> =>
+  const project = (
+    target: Source,
+    children: Expansion | undefined,
+    level: number,
+  ): Effect.Effect<ReadonlyArray<string>> =>
+    Effect.gen(function* () {
+      if (hasActiveNodes(children) && children !== undefined) {
+        const fits = level >= reveal || (yield* program.payload(target, leafText(target, children))).hidden === 0
+        const nested = yield* itemsOf(new Expansion({ ...children, window: target.extent }), fits ? level : reveal)
+        return [program.envelope(target, new Payload({ attrs: [], body: indent(nested.join('\n')), hidden: 0 }))]
+      }
+      const text = leafText(target, children)
+      if (level < reveal && children !== undefined) {
+        const payload = yield* program.payload(target, text)
+        if (payload.hidden === 0) {
+          const body = indent(payload.body)
+          return [program.envelope(target, new Payload({ ...payload, body }))]
+        }
+      }
+      const payload = yield* statsPayload(program, target, text)
+      return [program.envelope(target, payload)]
+    })
+
+  const renderBranch = (
+    branch: Branch,
+    enveloped: boolean,
+    level: number,
+    keepRefs: boolean,
+  ): Effect.Effect<ReadonlyArray<string>> =>
     Effect.gen(function* () {
       const { source } = branch
       if (!enveloped) {
-        return hasActiveNodes(branch.children) && branch.children !== undefined
-          ? yield* itemsOf(new Expansion({ ...branch.children, window: source.extent }))
-          : yield* textTag(leafText(source, branch.children))
+        return yield* project(source, branch.children, level)
       }
       const planned = source.identity === '' ? undefined : plan.get(source.identity)
       if (planned !== undefined && (claimed.has(source.identity) || planned.length === 0)) {
         claimed.add(source.identity)
-        return [program.reference(source)]
+        return keepRefs ? [program.reference(source)] : []
       }
       if (planned !== undefined) claimed.add(source.identity)
       const target = planned === undefined ? source : new Source({ ...source, extent: planned })
       const children =
         planned === undefined ? branch.children : merge(members.get(source.identity) ?? [branch], source.text, planned)
-      if (hasActiveNodes(children) && children !== undefined) {
-        const nested = yield* itemsOf(new Expansion({ ...children, window: target.extent }))
-        return [program.envelope(target, new Payload({ attrs: [], body: indent(nested.join('\n')), hidden: 0 }))]
-      }
-      const payload = yield* statsPayload(program, target, leafText(target, children))
-      return [program.envelope(target, payload)]
+      return yield* project(target, children, level)
     })
 
-  function itemsOf(expansion: Expansion): Effect.Effect<ReadonlyArray<string>> {
+  function itemsOf(expansion: Expansion, level: number): Effect.Effect<ReadonlyArray<string>> {
     return Effect.gen(function* () {
       const { lines, code } = proseOf(expansion)
       const active = expansion.nodes.filter(
@@ -146,20 +176,34 @@ const renderGhost = (
       )
       const out: Array<string> = []
       let cursor = 0
+      let carry = ''
       for (const expanded of active) {
-        out.push(...(yield* textTag(sliceWindow(lines, code, expansion.window, cursor, expanded.node.meta.span.start))))
+        const { span, placement, label } = expanded.node.meta
+        const hoist = level < reveal && placement === 'inline'
+        const lineStart = lines.start(lines.lineOf(span.start))
+        const sameLine = hoist && carry !== '' && lineStart < cursor
+        if (sameLine) {
+          carry += `${sliceWindow(lines, code, expansion.window, cursor, span.start)}${label}`
+        } else {
+          const cut = hoist ? Math.max(cursor, lineStart) : span.start
+          out.push(...(yield* textTag(`${carry}${sliceWindow(lines, code, expansion.window, cursor, cut)}`, level)))
+          carry = hoist ? `${sliceWindow(lines, code, expansion.window, cut, span.start)}${label}` : ''
+        }
+        const keepRefs = level === 0 && placement === 'standalone'
         const branchItems = yield* Effect.forEach(expanded.branches, (branch) =>
-          renderBranch(branch, expanded.enveloped),
+          renderBranch(branch, expanded.enveloped, level + 1, keepRefs),
         )
         out.push(...branchItems.flat())
-        cursor = expanded.node.meta.span.end
+        cursor = span.end
       }
-      out.push(...(yield* textTag(sliceWindow(lines, code, expansion.window, cursor, expansion.text.length))))
+      out.push(
+        ...(yield* textTag(`${carry}${sliceWindow(lines, code, expansion.window, cursor, expansion.text.length)}`, level)),
+      )
       return out
     })
   }
 
-  return Effect.map(itemsOf(root), (items) => items.join('\n'))
+  return Effect.map(itemsOf(root, 0), (items) => items.join('\n'))
 }
 
 const writeLine = (stream: NodeJS.WriteStream, text: string): void => {
@@ -168,12 +212,8 @@ const writeLine = (stream: NodeJS.WriteStream, text: string): void => {
 
 const presentGhost = (outcome: Outcome): Effect.Effect<void> =>
   Effect.sync(() => {
-    if (outcome.toStdout) {
-      writeLine(process.stdout, outcome.text)
-      writeLine(process.stderr, outcome.skeleton)
-    } else {
-      writeLine(process.stdout, outcome.skeleton)
-    }
+    writeLine(process.stdout, outcome.skeleton)
+    for (const output of outcome.report.outputs) process.stderr.write(`uncat: wrote ${output.path}\n`)
     for (const diagnostic of outcome.report.diagnostics) {
       process.stderr.write(`uncat: ${diagnostic.message}${diagnostic.hint === '' ? '' : ` (${diagnostic.hint})`}\n`)
     }
@@ -183,11 +223,13 @@ export const feature: Feature = defineFeature({
   name: NAME,
   refine: (self, base) => ({
     settings: [...base.settings, ghost],
-    tree: (root, attested) => renderGhost(self, root, attested),
+    tree: (root, attested) =>
+      Effect.flatMap(ghost.read, (level) => renderGhost(self, root, attested, Math.max(1, level))),
     presenters: [
       new Presenter({
         name: NAME,
-        auto: (settings) => settings?.[NAME] === true,
+        skeleton: true,
+        auto: (settings) => typeof settings?.[NAME] === 'number' && settings[NAME] > 0,
         present: presentGhost,
       }),
       ...base.presenters,

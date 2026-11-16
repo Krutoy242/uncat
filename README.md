@@ -88,7 +88,7 @@ echo @file.txt | uncat        # → stdout
 **Interface**
 
 - Full feature parity between CLI and API
-- Ghost mode (`-g`, `--ghost`): present parallel expansion hierarchy replacing file payloads with stats (line/char count)
+- Ghost mode (`-g`): print the expansion skeleton instead of payloads; your own text stays verbatim, included sources show line/char counts (raw tokens are shown hoisted with their counts, although the real output interpolates them inline). Repeat the flag (`-gg`, `-ggg`) to reveal prose one level deeper. The full expansion is still written when an output file is targeted.
 - Output modes (`--mode`): HUD (for users), ghost (`-g`), raw (`stdin`/`stdout` pipe), JSON (for AI agents) — chosen automatically from the terminal, flags, and agent environment
 - Non-piped output provides meta information like total size, total line/char count, from-to line/char positions of every located block
 - Actionable errors with fuzzy path suggestions

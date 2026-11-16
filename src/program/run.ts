@@ -41,6 +41,7 @@ const measure = (text: string): { readonly bytes: number; readonly chars: number
 
 const raw = new Presenter({
   name: 'raw',
+  skeleton: false,
   auto: () => true,
   present: (outcome) =>
     Effect.sync(() => {
@@ -52,7 +53,13 @@ const raw = new Presenter({
     }),
 })
 
-const resolveSettings = Effect.fnUntraced(function* (program: Program, given: Readonly<Record<string, unknown>>) {
+export const resolveSettings: (
+  program: Program,
+  given: Readonly<Record<string, unknown>>,
+) => Effect.Effect<Readonly<Record<string, unknown>>, Fault> = Effect.fnUntraced(function* (
+  program: Program,
+  given: Readonly<Record<string, unknown>>,
+) {
   const known = settingsOf(program)
   const keys = new Set(known.map((setting) => setting.key))
   const stray = Object.keys(given).find((key) => !keys.has(key))
@@ -61,9 +68,14 @@ const resolveSettings = Effect.fnUntraced(function* (program: Program, given: Re
   }
   const entries = yield* Effect.forEach(known, (setting) =>
     Schema.decodeUnknownEffect(Schema.toType(setting.codec))(given[setting.key] ?? setting.fallback).pipe(
+      Effect.catch((typed) =>
+        Schema.decodeUnknownEffect(setting.codec)(given[setting.key] ?? setting.fallback).pipe(
+          Effect.mapError(() => typed),
+        ),
+      ),
       Effect.map((decoded) => [setting.key, decoded] as const),
       Effect.mapError((issue) =>
-        fault('invalid-setting', `invalid value for "${setting.key}"`, setting.key, issue.message),
+        fault('invalid-setting', `invalid value for "${setting.key}"`, setting.key, String(issue)),
       ),
     ),
   )
@@ -176,9 +188,10 @@ export const run: (program: Program, request: Request) => Effect.Effect<Outcome,
       )
       const attested = yield* program.attest(input.text)
       const tree = yield* expand(program, input.text)
+      const needsSkeleton = !request.present || presenter.skeleton
       const [rendered, skeleton] = yield* Effect.all([
         render(program, tree, attested),
-        program.tree(tree, attested),
+        needsSkeleton ? program.tree(tree, attested) : Effect.succeed(''),
       ])
       const text = yield* program.finalize(rendered)
       const written = input.target === undefined ? [] : yield* persist(program, text, input.target)
@@ -214,7 +227,7 @@ export const run: (program: Program, request: Request) => Effect.Effect<Outcome,
           detail: `${elapsedMs}`,
         }),
       )
-      return new Outcome({ text, skeleton, report, toStdout: input.target === undefined })
+      return new Outcome({ text, report, toStdout: input.target === undefined })
     }).pipe(Ambient.within({ scope: input.scope, lineage: input.identity === '' ? [] : [input.identity] }))
   }).pipe(Effect.provideService(Ambient.Current, frame))
   if (request.present) yield* presenter.present(outcome).pipe(Effect.provideService(Ambient.Current, frame))

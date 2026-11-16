@@ -13,6 +13,7 @@ export const feature: Feature = defineFeature({
       ...base.presenters,
       new Presenter({
         name: 'json',
+        skeleton: true,
         auto: () => false,
         present: (outcome) =>
           Effect.sync(() => {

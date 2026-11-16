@@ -15,7 +15,7 @@ class BracketToken extends Schema.Class<BracketToken>('uncat/bracket/BracketToke
   path: Schema.String.check(
     Schema.isPattern(/^[^\][\n]+$/, {
       arbitraryConstraint: {
-        patterns: [{ source: '^[a-z0-9_-]{1,6}(?: [a-z0-9_-]{1,6}){0,2}\\.[a-z]{1,3}$', flags: '' }],
+        patterns: [{ source: '^[a-z0-9][a-z0-9_-]{0,5}(?: [a-z0-9_-]{1,6}){0,2}(?:\\.[a-z]{1,3})?$', flags: '' }],
       },
     }),
   ),

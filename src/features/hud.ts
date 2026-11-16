@@ -256,6 +256,7 @@ export const feature: Feature = defineFeature({
       ...base.presenters,
       new Presenter({
         name: NAME,
+        skeleton: false,
         auto: () => hasTTY && (process.stderr.isTTY ?? false) && !isCI,
         present: (outcome) =>
           Effect.gen(function* () {

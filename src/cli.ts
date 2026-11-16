@@ -5,7 +5,7 @@
  */
 import { stripVTControlCharacters, styleText } from 'node:util'
 import { cli } from 'cleye'
-import { Cause, Effect, Exit, Schema } from 'effect'
+import { Cause, Effect, Exit } from 'effect'
 import packageJson from '../package.json' with { type: 'json' }
 import { syntaxOf } from './program/grammar.ts'
 import { Request, execute, settingsOf } from './program/run.ts'
@@ -19,9 +19,9 @@ const flags = Object.fromEntries(
   settingsOf(program).map((setting) => [
     setting.key,
     {
-      type: setting.kind === 'flag' ? Boolean : Schema.toStandardSchemaV1(setting.codec),
+      type: setting.cli.type,
       description: setting.description,
-      default: setting.fallback,
+      ...(!Array.isArray(setting.cli.type) ? { default: setting.fallback } : {}),
       ...(setting.alias === '' ? {} : { alias: setting.alias }),
       ...(setting.placeholder === '' ? {} : { placeholder: setting.placeholder }),
     },
@@ -58,7 +58,7 @@ const argv = cli({
         let param = ''
         if ('placeholder' in flag && typeof flag.placeholder === 'string') {
           param = ` ${paint('magenta', flag.placeholder)}`
-        } else {
+        } else if (!('type' in flag && Array.isArray(flag.type))) {
           const p = renderers.flagParameter('type' in flag ? flag.type : flag)
           if (p) param = ` ${paint('magenta', p)}`
         }
@@ -111,7 +111,9 @@ const exit = await Effect.runPromiseExit(
       input: argv._.input,
       output: argv._.output,
       text: undefined,
-      settings: Object.fromEntries(Object.entries(argv.flags).filter(([key]) => key !== 'help' && key !== 'version')),
+      settings: Object.fromEntries(
+        Object.entries(argv.flags).filter(([key]) => key !== 'help' && key !== 'version'),
+      ),
       present: true,
     }),
   ),
