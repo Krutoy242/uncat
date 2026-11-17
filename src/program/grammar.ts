@@ -67,7 +67,9 @@ export const compile = (body: Body, fragments: ReadonlyArray<Fragment>, sigils: 
   const lead = section('lead')
   const prefix = section('prefix')
   const suffixes = section('suffix')
-  const source = `${boundary}${lead}${escapeRegex(body.sigil)}${prefix}(?<body>${body.pattern})${suffixes}`
+  const marks = ordered(fragments, body, 'prefix').map((fragment) => `(?:${fragment.pattern(body.sigil)})`)
+  const guard = marks.length === 0 ? '' : `(?!${marks.join('|')})`
+  const source = `${boundary}${lead}${escapeRegex(body.sigil)}${prefix}${guard}(?<body>${body.pattern})${suffixes}`
   return new Compiled(body, new RegExp(source, 'gu'), groups)
 }
 

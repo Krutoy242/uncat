@@ -1,6 +1,6 @@
 {
   "name": "uncat",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "CLI and library for contextual text expansion for AI agents",
   "keywords": [
     "agents",

@@ -3,7 +3,7 @@
  * a located path into a loaded source so that every other path-shaped syntax
  * can reuse a single reader instead of touching the filesystem itself.
  */
-import { readFile, stat } from 'node:fs/promises'
+import { readFile, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { Context, Effect, Layer, Schema, SchemaGetter } from 'effect'
@@ -42,6 +42,7 @@ const failure = (code: string, path: string, message: string, hint: string): Fau
 
 class FilePort extends Context.Service<FilePort>()('uncat/file/FilePort', {
   make: Effect.sync(() => ({
+    canonical: (path: string): Effect.Effect<string> => Effect.promise(() => realpath(path).catch(() => path)),
     exists: (path: string): Effect.Effect<boolean> =>
       Effect.promise(() =>
         stat(path).then(
@@ -95,7 +96,7 @@ export const feature: Feature = defineFeature({
         const port = yield* FilePort
         const target = expandHome(path)
         const candidate = isAbsolute(target) ? target : resolve(frame.root, target)
-        return (yield* port.exists(candidate)) ? candidate : yield* base.locate(path)
+        return (yield* port.exists(candidate)) ? yield* port.canonical(candidate) : yield* base.locate(path)
       }).pipe(Effect.provide(FilePort.layer)),
     open: (path) =>
       Effect.gen(function* () {

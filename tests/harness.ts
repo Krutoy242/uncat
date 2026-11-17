@@ -3,7 +3,7 @@
  * rooted at a scratch directory with every setting at its declared default,
  * so each law can override only the settings it is actually about.
  */
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Effect, Scope } from 'effect'
@@ -28,7 +28,7 @@ export const within =
           root,
           depth: 0,
           lineage: [],
-          settings: { ...defaults, mode: 'raw', ...settings },
+          settings: { ...defaults, mode: 'raw', shell: false, ...settings },
         }),
       ),
     )
@@ -40,7 +40,7 @@ export const expandText = (text: string): Effect.Effect<string> =>
   })
 
 export const scratch: Effect.Effect<string, never, Scope.Scope> = Effect.acquireRelease(
-  Effect.promise(() => mkdtemp(join(tmpdir(), 'uncat-laws-'))),
+  Effect.promise(async () => realpath(await mkdtemp(join(tmpdir(), 'uncat-laws-')))),
   (directory) => Effect.promise(() => rm(directory, { recursive: true, force: true })),
 )
 

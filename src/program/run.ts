@@ -115,10 +115,16 @@ class Origin extends Data.Class<{
 
 const origin = Effect.fnUntraced(function* (program: Program, request: Request, root: string) {
   if (request.text !== undefined)
-    return new Origin({ text: request.text, scope: root, identity: '', target: request.output })
+    return new Origin({
+      text: request.text,
+      scope: root,
+      identity: '',
+      target: request.output === undefined ? undefined : resolve(root, request.output),
+    })
   if (request.input !== undefined && request.input !== '-') {
     const source = yield* program.open(request.input)
-    const target = request.output ?? defaultTarget(resolve(root, request.input))
+    const target =
+      request.output === undefined ? defaultTarget(resolve(root, request.input)) : resolve(root, request.output)
     return new Origin({ text: source.text, scope: source.scope, identity: source.identity, target })
   }
   if (process.stdin.isTTY)
@@ -127,7 +133,12 @@ const origin = Effect.fnUntraced(function* (program: Program, request: Request, 
     try: () => readAll(process.stdin),
     catch: (cause) => fault('stdin', `cannot read standard input: ${String(cause)}`, '', ''),
   })
-  return new Origin({ text, scope: root, identity: '', target: request.output })
+  return new Origin({
+    text,
+    scope: root,
+    identity: '',
+    target: request.output === undefined ? undefined : resolve(root, request.output),
+  })
 })
 
 const persist = Effect.fnUntraced(function* (program: Program, text: string, target: string) {
@@ -163,7 +174,12 @@ export const run: (program: Program, request: Request) => Effect.Effect<Outcome,
   const started = yield* Clock.currentTimeMillis
   const settings = yield* resolveSettings(program, request.settings)
   const presenter = yield* choose(program, settings)
-  const root = process.cwd()
+  const root = yield* program.workdir(process.cwd()).pipe(
+    Effect.provideService(
+      Ambient.Current,
+      new Ambient.Frame({ correlationId: 'u', scope: '', root: '', depth: 0, lineage: [], settings }),
+    ),
+  )
   const frame = new Ambient.Frame({
     correlationId: 'u',
     scope: root,

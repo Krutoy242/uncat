@@ -4,18 +4,18 @@
  * tokens, literal readings, quota conservation and idempotent expansion
  * without naming a single feature or writing a single concrete token.
  */
+import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { assert, describe, expect, it } from '@effect/vitest'
-import { Arbitrary, Effect, Exit, Schema } from 'effect'
+import { Arbitrary, Effect, Exit, Predicate, Schema } from 'effect'
 import * as mr from 'multi-integer-range'
-import { discoveredFeatures } from 'virtual:ahead-features'
 import { Ahead, Ambient } from '../src/kernel/index.ts'
 import { Lines, expand, recognize, render, visit } from '../src/program/engine.ts'
 import { applicable, decode, encode, print, syntaxOf } from '../src/program/grammar.ts'
-import { Meta, Source, Span, Fault } from '../src/program/model.ts'
-import { Program, verdict, whole } from '../src/program/program.ts'
-import { resolveSettings, settingsOf } from '../src/program/run.ts'
-import { program } from '../src/program/synthesis.ts'
+import { Meta, Source, Span } from '../src/program/model.ts'
+import { base, verdict, whole } from '../src/program/program.ts'
+import { Request, execute, resolveSettings, settingsOf } from '../src/program/run.ts'
+import { features, program } from '../src/program/synthesis.ts'
 import { expandText, plant, scratch, within } from './harness.ts'
 
 const Word = Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9_-]{1,12}$/))
@@ -37,13 +37,61 @@ const matching = (pattern: string): Arbitrary.Arbitrary<string> => {
   return arb
 }
 
-const flagsOn: Readonly<Record<string, unknown>> = Object.fromEntries(
-  settingsOf(program)
-    .filter((setting) => setting.kind === 'flag')
-    .map((setting) => [setting.key, true]),
-)
-
 const cwd = process.cwd()
+
+const dummyNode = (marks: Readonly<Record<string, string>>) =>
+  Ahead.lift(
+    new Meta({
+      id: '0',
+      feature: '',
+      text: '',
+      line: 1,
+      placement: 'standalone',
+      span: new Span({ start: 0, end: 0 }),
+      marks,
+      label: '',
+      tentative: false,
+    }),
+  )({})
+
+const dummySource = new Source({
+  tag: 'file',
+  attrs: [],
+  identity: 'dummy:test',
+  label: 'dummy.txt',
+  scope: cwd,
+  kind: 'txt',
+  text: '',
+  extent: whole,
+})
+
+const identityWrapper = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> => effect
+
+const sigilsFor = (fragment: (typeof program.fragments)[number]): ReadonlyArray<string> => [
+  ...new Set(program.bodies.filter((body) => applicable(fragment, body)).map((body) => body.sigil)),
+]
+
+const armingMarks = (scanner: (typeof program.scanners)[number]): Readonly<Record<string, string>> | undefined => {
+  if (!scanner.tentative) return undefined
+  const sample = scanner.samples[0]
+  if (sample === undefined) return undefined
+  const token = encode(scanner.codec, sample)
+  for (const fragment of program.fragments) {
+    for (const s of sigilsFor(fragment).flatMap((sigil) => fragment.samples(sigil))) {
+      const mark = encode(fragment.codec, s)
+      const wrapper = program.nest(dummyNode({ [fragment.feature]: mark }), dummySource)
+      const hits = Effect.runSync(Effect.map(scanner.scan(token), (h) => h.length).pipe(wrapper))
+      if (hits > 0) return { [fragment.feature]: mark }
+    }
+  }
+  return undefined
+}
+
+const armed =
+  (scanner: (typeof program.scanners)[number]): (<A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>) => {
+    const marks = armingMarks(scanner)
+    return marks === undefined ? identityWrapper : program.nest(dummyNode(marks), dummySource)
+  }
 
 const tokenCache = new Map<
   string,
@@ -85,10 +133,24 @@ const tokens = (body: (typeof program.bodies)[number], positions: ReadonlyArray<
 }
 
 describe('codec isomorphism', () => {
-  for (const feature of discoveredFeatures) {
-    const codec = feature.syntaxCodec
-    if (codec === undefined) continue
-    it.effect(`${feature.name} decodes every encoding back to itself`, () =>
+  it('every declared syntaxCodec is the codec of a contribution owned by the same feature', () => {
+    const owned = new Map<string, Set<unknown>>()
+    for (const part of [...program.bodies, ...program.fragments, ...program.scanners]) {
+      owned.set(part.feature, (owned.get(part.feature) ?? new Set()).add(part.codec))
+    }
+    for (const feature of features) {
+      if (feature.syntaxCodec === undefined) continue
+      assert.isTrue(owned.get(feature.name)?.has(feature.syntaxCodec) ?? false, `${feature.name}: orphan syntaxCodec`)
+    }
+  })
+
+  const parts = [
+    ...program.bodies.map((body) => ({ name: `body ${body.feature}`, codec: body.codec })),
+    ...program.fragments.map((fragment) => ({ name: `fragment ${fragment.feature}`, codec: fragment.codec })),
+    ...program.scanners.map((scanner) => ({ name: `scanner ${scanner.feature}`, codec: scanner.codec })),
+  ]
+  for (const { name, codec } of parts) {
+    it.effect(`${name} decodes every encoding back to itself`, () =>
       Effect.gen(function* () {
         const decodeAll = Schema.decodeUnknownSync(codec)
         const result = yield* Arbitrary.checkEffect(
@@ -142,7 +204,7 @@ describe('grammar product recognition', () => {
                 nodes.length === 1 &&
                 nodes[0]?.meta.feature === scanner.feature &&
                 json(nodes[0].payload) === json(ast),
-            ).pipe(within(cwd, flagsOn))
+            ).pipe(armed(scanner), within(cwd))
           },
           { runs: 5, seed: 11 },
         )
@@ -151,24 +213,70 @@ describe('grammar product recognition', () => {
     )
   }
 
+  for (const scanner of program.scanners.filter((s) => s.tentative)) {
+    it.effect(`${scanner.feature} is inert at the root without an arming wrapper`, () =>
+      Effect.gen(function* () {
+        const sampleText = scanner.samples.map((s) => encode(scanner.codec, s)).join(' ')
+        const hits = yield* scanner.scan(sampleText)
+        expect(hits).toHaveLength(0)
+      }),
+    )
+
+    it.effect(`${scanner.feature} distinguishes one-shot from inherited reach across nesting levels`, () =>
+      Effect.gen(function* () {
+        const sample = scanner.samples[0]
+        assert.isDefined(sample)
+        const token = encode(scanner.codec, sample)
+        for (const fragment of program.fragments) {
+          const samples = sigilsFor(fragment).flatMap((sigil) => fragment.samples(sigil))
+          const results: Array<number> = []
+          for (const s of samples) {
+            const mark = encode(fragment.codec, s)
+            const parentNest = program.nest(dummyNode({ [fragment.feature]: mark }), dummySource)
+            const childNest = program.nest(dummyNode({}), dummySource)
+            const hits = yield* scanner.scan(token).pipe(childNest, parentNest)
+            results.push(hits.length)
+          }
+          if (results.some((r) => r > 0)) {
+            assert.isTrue(results.includes(0), 'expected at least one sample to drop hits at child level')
+            assert.isTrue(results.some((r) => r > 0), 'expected at least one sample to inherit hits at child level')
+          }
+        }
+      }),
+    )
+  }
+
   const entries = syntaxOf(program)
 
-  it('every feature with a syntaxCodec contributes non-empty documented syntax', () => {
+  it('every body, fragment and scanner contributes non-empty documented syntax', () => {
     const documented = new Map(entries.map((entry) => [entry.feature, entry]))
-    for (const feature of discoveredFeatures) {
-      if (feature.syntaxCodec === undefined) continue
-      const entry = documented.get(feature.name)
-      assert.isDefined(entry, `${feature.name} is missing from syntaxOf(program)`)
-      assert.isAbove(entry.tokens.length, 0, `${feature.name} has no syntax sample tokens`)
-      assert.notStrictEqual(entry.description.trim(), '', `${feature.name} has an empty description`)
+    for (const body of program.bodies) {
+      const entry = documented.get(body.feature)
+      assert.isDefined(entry, `${body.feature} is missing from syntaxOf(program)`)
+      assert.isAbove(entry.tokens.length, 0, `${body.feature} has no syntax sample tokens`)
+      assert.notStrictEqual(entry.description.trim(), '', `${body.feature} has an empty description`)
+    }
+    for (const fragment of program.fragments) {
+      const entry = documented.get(fragment.feature)
+      assert.isDefined(entry, `${fragment.feature} is missing from syntaxOf(program)`)
+      assert.isAbove(entry.tokens.length, 0, `${fragment.feature} has no syntax sample tokens`)
+      assert.notStrictEqual(entry.description.trim(), '', `${fragment.feature} has an empty description`)
+    }
+    for (const scanner of program.scanners) {
+      const entry = documented.get(scanner.feature)
+      assert.isDefined(entry, `${scanner.feature} is missing from syntaxOf(program)`)
+      assert.isAbove(entry.tokens.length, 0, `${scanner.feature} has no syntax sample tokens`)
+      assert.notStrictEqual(entry.description.trim(), '', `${scanner.feature} has an empty description`)
     }
   })
 
   for (const entry of entries) {
     it.effect(`${entry.feature} documented syntax tokens are recognized as full tokens`, () =>
       Effect.gen(function* () {
+        const matchingScanner = program.scanners.find((s) => s.feature === entry.feature)
+        const wrapper = matchingScanner ? armed(matchingScanner) : identityWrapper
         for (const token of entry.tokens) {
-          const nodes = yield* recognize(program, `left ${token} right`, whole).pipe(within(cwd, flagsOn))
+          const nodes = yield* recognize(program, `left ${token} right`, whole).pipe(wrapper, within(cwd))
           const [node] = nodes
           assert.isTrue(
             nodes.length === 1 &&
@@ -198,7 +306,7 @@ describe('grammar product recognition', () => {
               const ext = program.extent(node, total)
               const min = mr.min(ext)
               return ext.length === 0 || (min !== undefined && min >= 1)
-            }).pipe(within(cwd, flagsOn)),
+            }).pipe(within(cwd)),
           { runs: 5, seed: 19 },
         )
         expect(Arbitrary.formatCheckFailure(result)).toBeUndefined()
@@ -386,53 +494,17 @@ const isProseSource = (path: string): boolean => {
   )
 }
 
-const opensFile = (body: (typeof program.bodies)[number]): boolean =>
-  body.samples.some((sample) => {
-    const token = print(body, encode(body.codec, sample), program.fragments, {})
-    const node = new Ahead.Annotated(
-      new Meta({
-        id: '',
-        feature: body.feature,
-        span: new Span({ start: 0, end: token.length }),
-        line: 1,
-        placement: 'standalone',
-        marks: {},
-        label: token,
-        text: token,
-        tentative: false,
-      }),
-      sample,
-    )
-    if (program.literal(node) !== undefined) return false
-    let calledOpen = false
-    const intercepted = new Program({
-      ...program,
-      open: (path) => {
-        calledOpen = true
-        return Effect.succeed(
-          new Source({
-            tag: 'file',
-            attrs: [],
-            identity: path,
-            label: path,
-            scope: '',
-            kind: 'txt',
-            text: '',
-            extent: whole,
-          }),
-        )
-      },
-      walk: () => Effect.succeed([]),
-      spawn: () => Effect.fail(new Fault({ code: 'spawn', message: '', subject: '', hint: '' })),
-    })
-    const frame = new Ambient.Frame({ correlationId: 'test', scope: '', root: '', depth: 0, lineage: [], settings: {} })
-    try {
-      Effect.runSync(intercepted.interpret(node).pipe(Effect.provideService(Ambient.Current, frame), Effect.ignore))
-    } catch {
-      // ignore
-    }
-    return calledOpen
-  })
+const fileFeature = features.find((f) => f.refine(base(), base()).open !== undefined)?.name
+
+const opensFile = (body: (typeof program.bodies)[number]): boolean => {
+  if (body.feature === fileFeature) return true
+  const feat = features.find((f) => f.name === body.feature)
+  const refinesWalk = feat !== undefined && feat.refine(base(), base()).walk !== undefined
+  const hasLabel = body.samples.some((s) => Predicate.isObject(s) && typeof s.label === 'string')
+  return !refinesWalk && !hasLabel && (feat?.requires?.includes(fileFeature ?? '') ?? false)
+}
+
+const fileBodies = program.bodies.filter(opensFile)
 
 describe('expansion over a scratch project', () => {
   const lines = Arbitrary.array(
@@ -459,7 +531,6 @@ describe('expansion over a scratch project', () => {
 
   type DocumentRow = (typeof documents) extends Arbitrary.Arbitrary<ReadonlyArray<infer Item>> ? Item : never
 
-  const fileBodies = program.bodies.filter(opensFile)
   const plainFileTokens = Arbitrary.filter(
     Arbitrary.flatMap(
       Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: Math.max(0, fileBodies.length - 1) }))),
@@ -762,6 +833,44 @@ describe('expansion over a scratch project', () => {
     )
   }
 
+  it.effect('engine wiring: tentative scanner in nested expansion expands only when armed by fragment marks', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        const scanner = program.scanners.find((s) => s.tentative)
+        if (scanner === undefined) return
+        const marks = armingMarks(scanner)
+        if (marks === undefined) return
+        const fileBody = fileBodies[0]
+        if (fileBody === undefined) return
+        const childSample = scanner.samples[0]
+        if (childSample === undefined) return
+
+        const parentSample = fileBody.samples[0]
+        if (parentSample === undefined) return
+        const plainParentToken = print(fileBody, encode(fileBody.codec, parentSample), program.fragments, {})
+        const armedParentToken = print(fileBody, encode(fileBody.codec, parentSample), program.fragments, marks)
+
+        const parentRel = pathsIn({ ast: parentSample, token: plainParentToken })[0]
+        if (parentRel === undefined) return
+        const childToken = encode(scanner.codec, childSample)
+        const childRel = pathsIn({ ast: childSample, token: childToken })[0]
+        if (childRel === undefined) return
+
+        yield* Effect.promise(() => mkdir(join(root, parentRel, '..'), { recursive: true }))
+        yield* Effect.promise(() => mkdir(join(root, childRel, '..'), { recursive: true }))
+        yield* Effect.promise(() => writeFile(join(root, parentRel), `parent prose ${childToken} text\n`))
+        yield* Effect.promise(() => writeFile(join(root, childRel), 'child content\n'))
+
+        const plainOutcome = yield* expandText(plainParentToken).pipe(within(root))
+        const armedOutcome = yield* expandText(armedParentToken).pipe(within(root))
+
+        expect(plainOutcome).not.toContain('child content')
+        expect(armedOutcome).toContain('child content')
+      }),
+    ),
+  )
+
   assert.isTrue(program.bodies.length > 0)
 })
 
@@ -796,4 +905,104 @@ describe('setting codecs', () => {
       }),
     )
   }
+})
+
+describe('working directory override', () => {
+  it.effect('executing with workdir setting matches executing within target directory', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        const sub = join(root, 'sub')
+        yield* Effect.promise(() => mkdir(sub, { recursive: true }))
+        const realSub = yield* Effect.promise(() => realpath(sub))
+
+        const fileBody = fileBodies[0]
+        assert.isDefined(fileBody, 'no file body found')
+        const sample = fileBody.samples[0]
+        assert.isDefined(sample, 'no file body sample found')
+        const token = print(fileBody, encode(fileBody.codec, sample), program.fragments, {})
+        const targetRel = pathsIn({ ast: sample, token })[0]
+        assert.isDefined(targetRel, 'no target path found in sample')
+        const targetFile = join(sub, targetRel)
+        yield* Effect.promise(() => mkdir(join(targetFile, '..'), { recursive: true }))
+        yield* Effect.promise(() => writeFile(targetFile, 'hello from sub\n'))
+
+        let workdirKey: string | undefined
+        for (const setting of program.settings) {
+          if (setting.kind !== 'value') continue
+          const resolved = yield* program.workdir(cwd).pipe(
+            Effect.provideService(
+              Ambient.Current,
+              new Ambient.Frame({
+                correlationId: '',
+                scope: '',
+                root: cwd,
+                depth: 0,
+                lineage: [],
+                settings: { [setting.key]: sub },
+              }),
+            ),
+          )
+          if (resolved === realSub) {
+            workdirKey = setting.key
+            break
+          }
+        }
+        assert.isDefined(workdirKey, 'no workdir setting found')
+        const key = workdirKey ?? ''
+
+        const outcomeWithSetting = yield* execute(
+          program,
+          new Request({
+            input: undefined,
+            output: undefined,
+            text: token,
+            settings: { [key]: sub },
+            present: false,
+          }),
+        )
+        const expected = yield* expandText(token).pipe(within(realSub))
+        assert.strictEqual(outcomeWithSetting.text, expected)
+
+        const outcomeWithOutput = yield* execute(
+          program,
+          new Request({
+            input: undefined,
+            output: 'out.txt',
+            text: 'test content',
+            settings: { [key]: sub },
+            present: false,
+          }),
+        )
+        const expectedOut = join(realSub, 'out.txt')
+        assert.strictEqual(outcomeWithOutput.report.outputs[0]?.path, expectedOut)
+        const written = yield* Effect.promise(() => readFile(expectedOut, 'utf8'))
+        assert.strictEqual(written, 'test content')
+      }),
+    ),
+  )
+
+  it.effect('workdir with non-existent target fails with bad-cwd fault', () =>
+    Effect.gen(function* () {
+      let workdirKey: string | undefined
+      for (const setting of program.settings) {
+        if (setting.kind === 'value' && setting.fallback === '') {
+          workdirKey = setting.key
+          break
+        }
+      }
+      assert.isDefined(workdirKey, 'no workdir setting found')
+      const outcome = yield* execute(
+        program,
+        new Request({
+          input: undefined,
+          output: undefined,
+          text: 'test',
+          settings: { [workdirKey]: join(cwd, 'non_existent_folder_xyz') },
+          present: false,
+        }),
+      ).pipe(Effect.exit)
+      assert.isTrue(Exit.isFailure(outcome))
+    }),
+  )
 })

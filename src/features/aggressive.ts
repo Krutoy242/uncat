@@ -1,13 +1,27 @@
 /*
- * Opt-in aggressive mode that treats sigil-free path mentions, bare or wrapped
- * in inline code, as tentative inclusions that silently stay plain text unless
- * they resolve to a real file, which lets ordinary prose double as a manifest.
+ * Aggressive expansion prefix that treats sigil-free path mentions inside the
+ * targeted source, bare or in code, as tentative inclusions of real files.
  */
-import { Effect, Schema, SchemaGetter } from 'effect'
-import { Hit, Scanner, Span, flag } from '../program/model.ts'
+import { Context, Effect, Schema, SchemaGetter } from 'effect'
+import { Fragment, Hit, Scanner, Span } from '../program/model.ts'
 import { Feature, defineFeature, owns } from '../program/program.ts'
 
 const NAME = 'aggressive'
+
+const Reach = Context.Reference<'off' | 'once' | 'deep'>('uncat/aggressive/Reach', {
+  defaultValue: () => 'off',
+})
+
+class ReachMark extends Schema.Class<ReachMark>('uncat/aggressive/ReachMark')({ deep: Schema.Boolean }) {}
+
+const markCodec = Schema.Literals(['+', '++']).pipe(
+  Schema.decodeTo(ReachMark, {
+    decode: SchemaGetter.transform((text: '+' | '++') => ({ deep: text === '++' })),
+    encode: SchemaGetter.transform((mark: { readonly deep: boolean }) => (mark.deep ? '++' : '+')),
+  }),
+)
+
+const decodeMark = Schema.decodeUnknownSync(markCodec)
 
 const SEGMENT = String.raw`\.?[\p{L}\p{N}_@+-][\p{L}\p{N}_.@+-]*`
 
@@ -42,12 +56,11 @@ const syntaxCodec = Schema.String.pipe(
   }),
 )
 
-const enabled = flag({ key: 'aggressive', alias: 'a', description: 'Also expand sigil-free paths that exist on disk' })
-
 const scan = (text: string): Effect.Effect<ReadonlyArray<Hit>> =>
-  Effect.map(enabled.read, (on) =>
-    on
-      ? [...text.matchAll(SCAN)].map((match) => {
+  Effect.map(Reach, (reach) =>
+    reach === 'off'
+      ? []
+      : [...text.matchAll(SCAN)].map((match) => {
           const quoted = match.groups?.['quoted']
           const path = quoted ?? match.groups?.['bare'] ?? ''
           return new Hit({
@@ -55,8 +68,7 @@ const scan = (text: string): Effect.Effect<ReadonlyArray<Hit>> =>
             payload: new BareToken({ path, quoted: quoted !== undefined }),
             label: `\`${path}\``,
           })
-        })
-      : [],
+        }),
   )
 
 export const feature: Feature = defineFeature({
@@ -64,7 +76,19 @@ export const feature: Feature = defineFeature({
   requires: ['file'],
   syntaxCodec,
   refine: (self, base) => ({
-    settings: [...base.settings, enabled],
+    fragments: [
+      ...base.fragments,
+      new Fragment({
+        feature: NAME,
+        position: 'prefix',
+        rank: 2,
+        sigils: ['@'],
+        pattern: () => String.raw`\+\+?`,
+        codec: markCodec,
+        description: 'Aggressive expansion of this source (+) or of its whole subtree (++)',
+        samples: () => [new ReachMark({ deep: false }), new ReachMark({ deep: true })],
+      }),
+    ],
     scanners: [
       ...base.scanners,
       new Scanner({
@@ -72,7 +96,7 @@ export const feature: Feature = defineFeature({
         priority: 0,
         tentative: true,
         codec: syntaxCodec,
-        description: 'Bare or inline-code path when -a is enabled',
+        description: 'Bare or inline-code path inside a @+ source',
         samples: [
           new BareToken({ path: 'path/file.ts', quoted: false }),
           new BareToken({ path: 'path/file.ts', quoted: true }),
@@ -80,6 +104,18 @@ export const feature: Feature = defineFeature({
         scan,
       }),
     ],
+    nest: (node, source) => {
+      const inner = base.nest(node, source)
+      const mark = node.meta.marks[NAME]
+      return (effect) =>
+        Effect.flatMap(Reach, (reach) =>
+          Effect.provideService(
+            inner(effect),
+            Reach,
+            mark !== undefined ? (decodeMark(mark).deep ? 'deep' : 'once') : reach === 'deep' ? 'deep' : 'off',
+          ),
+        )
+    },
     interpret: (node) =>
       owns(NAME)(node) && Schema.is(BareToken)(node.payload)
         ? Effect.map(self.open(node.payload.path.replaceAll('\\', '/')), (source) => [source])

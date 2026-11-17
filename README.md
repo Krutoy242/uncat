@@ -26,10 +26,11 @@ npm i -g uncat      # zero runtime dependencies, Node.js 26+
 - `@:clipboard` — System clipboard content
 - `` !`ls -la` `` — Shell command output
 - `file:///path/to/file.ts#L1-5` — Bare file URI with optional line anchor
-- `path/file.ts`, `` `path/file.ts` `` — Bare or inline-code path when -a is enabled
+- `path/file.ts`, `` `path/file.ts` `` — Bare or inline-code path inside a @+ source
 - `@file.txt:5`, `@file.txt:1-5`, `@file.txt:-5` — Single line, line range, tail slice, or #L anchor
 - `@@file.txt`, `` !!`ls -la` `` — Raw string interpolation without wrapper tag
 - `@=file.txt`, `@@=file.txt` — Direct inclusion without recursive expansion
+- `@+file.txt`, `@@=+file.txt`, `@++file.txt`, `@@=++file.txt` — Aggressive expansion of this source (+) or of its whole subtree (++)
 - `\@file.txt`, `` \!`ls -la` `` — Escaped literal token
 <!-- syntax:end -->
 
@@ -37,8 +38,8 @@ npm i -g uncat      # zero runtime dependencies, Node.js 26+
 
 - **Positioning**: a standalone token on a line expands as an in-place block; a token inside a line is hoisted above, leaving `` `file.txt` `` or `` `ls -la` `` in the text (`Raw` tokens always interpolate directly into the line). Inside an expanded file, nested blocks are placed right after their parent so the parent stays faithful to its source.
 - **Code Ignoring**: Markdown code blocks (`` ` ``, `~~~`) are skipped with nesting awareness.
-- **Recursion**: enabled for prose/markup files; source code files (e.g. `.ts`) and shell command output are expanded without recursion. Depth is bounded (`--depth`) and cycles are cut.
-- **Path Resolution**: priority is given to the current file's directory → `cwd`:
+- **Recursion**: enabled for prose/markup files; source code files (e.g. `.ts`) and shell command output are expanded without recursion (+/++ only affect sources that recurse; = overrides them). Depth is bounded (`--depth`) and cycles are cut.
+- **Path Resolution**: priority is given to the current file's directory → `cwd` (or the directory set by `-C` / `--cwd`, which replaces `cwd` for every path and shell token). Paths that begin with a prefix-shaped character (such as `+`) remain reachable through the bracket syntax (`@[+file.txt]`):
 
 ```bash
 mkdir -p ~/dir
@@ -81,6 +82,7 @@ Every expanded source is wrapped in an element named after its kind, which agent
 ```bash
 uncat file.txt                # → file_.txt
 uncat file.txt file-uncat.txt # → file-uncat.txt
+uncat -C ../repo prompt.md    # run as if started in ../repo
 uncat huge.log                # → huge_{01,02,...}.log (sliced by 350 KB)
 echo @file.txt | uncat        # → stdout
 ```
@@ -89,7 +91,7 @@ echo @file.txt | uncat        # → stdout
 
 - Full feature parity between CLI and API
 - Ghost mode (`-g`): print the expansion skeleton instead of payloads; your own text stays verbatim, included sources show line/char counts (raw tokens are shown hoisted with their counts, although the real output interpolates them inline). Repeat the flag (`-gg`, `-ggg`) to reveal prose one level deeper. The full expansion is still written when an output file is targeted.
-- Output modes (`--mode`): HUD (for users), ghost (`-g`), raw (`stdin`/`stdout` pipe), JSON (for AI agents) — chosen automatically from the terminal, flags, and agent environment
+- Output modes (`--mode`): HUD (for users), ghost (`-g`), raw (`stdin`/`stdout` pipe), JSON (for AI agents) — chosen automatically from the terminal and flags
 - Non-piped output provides meta information like total size, total line/char count, from-to line/char positions of every located block
 - Actionable errors with fuzzy path suggestions
 
@@ -98,8 +100,8 @@ echo @file.txt | uncat        # → stdout
 ```ts
 import { expand, run, uncat } from 'uncat'
 
-const text = await expand('Summarize @README.md', { aggressive: true })
-const { text: full, skeleton } = await uncat({ input: 'prompt.md' })
+const text = await expand('Summarize @+README.md')
+const { text: full, skeleton } = await uncat({ input: 'prompt.md', settings: { cwd: '../repo' } })
 const effect = run({ text: '@src/', settings: { depth: 2 } }) // Effect<Outcome, Fault>
 ```
 

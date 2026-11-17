@@ -60,6 +60,11 @@ export class Program {
   declare split: (text: string) => Effect.Effect<ReadonlyArray<string>>
   declare name: (target: string, index: number, total: number) => string
   declare observe: (signal: Signal) => Effect.Effect<void>
+  declare nest: (
+    node: Ahead.Annotated<Meta, unknown>,
+    source: Source,
+  ) => <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+  declare workdir: (start: string) => Effect.Effect<string, Fault>
   constructor(slots: Program) {
     Object.assign(this, slots)
   }
@@ -99,6 +104,8 @@ export const base = (): Program =>
     split: (text) => Effect.succeed([text]),
     name: (target) => target,
     observe: () => Effect.void,
+    nest: () => (effect) => effect,
+    workdir: Effect.succeed,
   })
 
 export class Feature extends Ahead.FeatureSpec<Program, string, string, string, Schema.Codec<unknown, string>> {}

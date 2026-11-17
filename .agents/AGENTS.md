@@ -43,3 +43,20 @@
 - TypeScript 7.0 accepts targets up to `es2025`; `es2026` arrives with 7.1, so the compiler target is `es2025` while the bundle targets `node26`.
 - `isolatedDeclarations` rejects call expressions in exported `extends` clauses, so `Schema.Class`, `Schema.TaggedError` and `Context.Service` classes stay module-private and cross-module contracts are `Data.Class` carriers, which are still values that carry their own types.
 - Checks: `pnpm typecheck && pnpm lint && pnpm test && pnpm build` (`pnpm check`).
+
+## Technical Debt & Backlog
+
+- **Mode and Raw Presenter**: `mode` setting and `raw` presenter are defined in `src/program/run.ts` rather than in an autonomous feature file in `src/features/`.
+- **Slot Requirements Channel (R)**: In `file.ts`, `glob.ts`, `shell.ts`, `fuzzy.ts`, `hud.ts`, and `uri.ts`, the `layers` slot is shadowed by local `Effect.provide(XPort.layer)` because program slots lack a generic requirement parameter `R` provided by `shared(program)`.
+- **Tentative Scope Isolation**: Tentative nodes currently fall back to `frame.root` on lookup failure in `scope.ts`, causing potential false inclusions in foreign documents (e.g. `@+node_modules/...`). Tentative nodes should resolve scope-only.
+- **npm Scope False Positives**: In recursively expanded Markdown, scoped packages like `@effect/vitest` match the file pattern and produce depth-1 diagnostics.
+
+## EffectTS docs
+
+@node_modules/effect/AGENTS.md
+
+## State on the start of the session:
+
+!`git status`
+!`git log -n 5 --oneline`
+!`git ls-files`

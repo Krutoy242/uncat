@@ -225,12 +225,12 @@ class MarkdownPort extends Context.Service<MarkdownPort>()('uncat/hud/MarkdownPo
   )
 }
 
-const summary = (outcome: Outcome): string => {
+const summary = (outcome: Outcome, root: string): string => {
   const { report } = outcome
   const headline = `**${report.sources}** sources · **${size(report.bytes)}** · **${report.lines}** lines · **${(report.elapsedMs / 1000).toFixed(2)} s**`
   const outputs = report.outputs.map(
     (output) =>
-      `| \`${(relative(process.cwd(), output.path) || output.path).replaceAll('\\', '/')}\` | ${segments(output.chars / Math.max(1, report.chars), 8, false)} ${size(output.bytes)} | ${output.lines} |`,
+      `| \`${(relative(root, output.path) || output.path).replaceAll('\\', '/')}\` | ${segments(output.chars / Math.max(1, report.chars), 8, false)} ${size(output.bytes)} | ${output.lines} |`,
   )
   const table = outputs.length === 0 ? [] : ['', '| output | volume | lines |', '| --- | --- | --- |', ...outputs]
   const chunks =
@@ -260,9 +260,10 @@ export const feature: Feature = defineFeature({
         auto: () => hasTTY && (process.stderr.isTTY ?? false) && !isCI,
         present: (outcome) =>
           Effect.gen(function* () {
+            const frame = yield* Ambient.Current
             const hud = yield* HudPort
             const markdown = yield* MarkdownPort
-            const rendered = yield* markdown.render(summary(outcome))
+            const rendered = yield* markdown.render(summary(outcome, frame.root))
             const tree = hud.settle()
             if (outcome.toStdout) process.stdout.write(outcome.text.endsWith('\n') ? outcome.text : `${outcome.text}\n`)
             const output = outcome.toStdout ? process.stderr : process.stdout

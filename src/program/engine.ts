@@ -244,6 +244,7 @@ const expandNode = Effect.fnUntraced(function* (
     const votes = yield* Effect.forEach(program.recursion, (policy) => policy(node, scoped))
     const children = verdict(votes, false)
       ? yield* expand(program, scoped.text, scoped.extent).pipe(
+          program.nest(node, scoped),
           Ambient.descend({ correlationId: branchId, scope: scoped.scope, identity: scoped.identity }),
         )
       : undefined
