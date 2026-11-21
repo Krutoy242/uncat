@@ -1,9 +1,12 @@
 /*
- * Shell substitution tokens that run a command in a child shell rooted at the
- * working directory and capture its output with timing, exit status, error
- * stream and any directory change, while also lending subprocess execution to
- * features that need to call out to the operating system.
+ * Shell substitution tokens that run a command in the best available shell,
+ * preferring bash, then PowerShell 7, then the platform command interpreter,
+ * while also lending subprocess execution to features that need to call out
+ * to the operating system.
  */
+import { constants } from 'node:fs'
+import { access, stat } from 'node:fs/promises'
+import { delimiter, dirname, join, resolve } from 'node:path'
 import { platform } from 'node:process'
 import { Context, Effect, Layer, Schema, SchemaGetter } from 'effect'
 import spawn, { SubprocessError } from 'nano-spawn'
@@ -42,22 +45,155 @@ const timeout = value({
 
 const enabled = flag({ key: 'shell', description: 'Run shell tokens (disable with --no-shell)', fallback: true })
 
-const invocation = (command: string): readonly [string, ReadonlyArray<string>] =>
+const isFile = async (candidate: string): Promise<boolean> => {
+  try {
+    return (await stat(candidate)).isFile() && (platform === 'win32' || (await access(candidate, constants.X_OK)) === undefined)
+  } catch {
+    return false
+  }
+}
+
+const onPath = async (name: string, reject: (candidate: string) => boolean = () => false): Promise<string | undefined> => {
+  const dirs = (process.env['PATH'] ?? '')
+    .split(delimiter)
+    .map((entry) => entry.replace(/^"|"$/g, ''))
+    .filter((entry) => entry !== '')
+  for (const dir of dirs) {
+    const candidate = join(dir, name)
+    if (reject(candidate)) continue
+    if (await isFile(candidate)) return candidate
+  }
+  return undefined
+}
+
+const firstOf = async (candidates: ReadonlyArray<string>): Promise<string | undefined> => {
+  for (const candidate of candidates) {
+    if (candidate !== '' && (await isFile(candidate))) return candidate
+  }
+  return undefined
+}
+
+const wslStub = (candidate: string): boolean =>
+  /[\\/]windows[\\/](?:system32|syswow64|windowsapps)[\\/]bash\.exe$/i.test(candidate)
+
+const envDir = (raw: string | undefined): string | undefined => {
+  const trimmed = raw?.trim()
+  return trimmed === '' || trimmed === undefined ? undefined : trimmed
+}
+
+const resolveBash = async (): Promise<string | undefined> => {
+  const explicit = envDir(process.env['GIT_BASH'])
+  if (platform === 'win32' && explicit !== undefined) {
+    const hit = await firstOf([explicit, join(explicit, 'bin', 'bash.exe'), join(explicit, 'usr', 'bin', 'bash.exe')])
+    if (hit !== undefined) return hit
+  }
+  const bash = await onPath(platform === 'win32' ? 'bash.exe' : 'bash', wslStub)
+  if (bash !== undefined) return bash
+  if (platform !== 'win32') return firstOf(['/bin/bash', '/usr/bin/bash', '/usr/local/bin/bash'])
+  const git = await onPath('git.exe')
+  const gitRoots = git === undefined ? [] : [dirname(dirname(git)), dirname(git)]
+  const homes = [
+    envDir(process.env['ProgramFiles']),
+    envDir(process.env['ProgramFiles(x86)']),
+    envDir(process.env['LocalAppData']) === undefined ? undefined : join(envDir(process.env['LocalAppData']) ?? '', 'Programs'),
+  ].filter((entry): entry is string => entry !== undefined)
+  const candidates = gitRoots
+    .flatMap((root) => [join(root, 'bin', 'bash.exe'), join(root, 'usr', 'bin', 'bash.exe')])
+    .concat(homes.flatMap((home) => [join(home, 'Git', 'bin', 'bash.exe'), join(home, 'Git', 'usr', 'bin', 'bash.exe')]))
+  return firstOf(candidates)
+}
+
+const resolvePwsh = async (): Promise<string | undefined> => {
+  const pwsh = await onPath(platform === 'win32' ? 'pwsh.exe' : 'pwsh')
+  if (pwsh !== undefined) return pwsh
+  if (platform !== 'win32') return firstOf(['/usr/bin/pwsh', '/usr/local/bin/pwsh'])
+  return firstOf([
+    join(envDir(process.env['ProgramFiles']) ?? '', 'PowerShell', '7', 'pwsh.exe'),
+    join(envDir(process.env['ProgramFiles(x86)']) ?? '', 'PowerShell', '7', 'pwsh.exe'),
+    join(envDir(process.env['LocalAppData']) ?? '', 'Microsoft', 'powershell', 'pwsh.exe'),
+  ])
+}
+
+type Backend = { readonly kind: 'bash' | 'pwsh' | 'cmd' | 'sh'; readonly file: string }
+
+let cached: { readonly env: string; readonly backend: Backend } | undefined
+
+const resolveShell = async (): Promise<Backend> => {
+  const env = [
+    process.env['PATH'] ?? '',
+    process.env['GIT_BASH'] ?? '',
+    process.env['ComSpec'] ?? '',
+    process.env['ProgramFiles'] ?? '',
+    process.env['ProgramFiles(x86)'] ?? '',
+    process.env['LocalAppData'] ?? '',
+  ].join('\n')
+  if (cached !== undefined && cached.env === env) return cached.backend
+  const bash = await resolveBash()
+  const pwsh = bash === undefined ? await resolvePwsh() : undefined
+  const backend: Backend =
+    bash !== undefined
+      ? { kind: 'bash', file: bash }
+      : pwsh !== undefined
+        ? { kind: 'pwsh', file: pwsh }
+        : platform === 'win32'
+          ? { kind: 'cmd', file: process.env['ComSpec'] ?? 'cmd.exe' }
+          : { kind: 'sh', file: 'sh' }
+  cached = { env, backend }
+  return backend
+}
+
+const bashScript = (command: string): string =>
   platform === 'win32'
-    ? ['cmd.exe', ['/d', '/s', '/c', command]]
-    : ['sh', ['-c', `trap 'printf "\\n${MARK}%s" "$PWD"' EXIT\n${command}`]]
+    ? `trap 'rc=$?; printf "\\n${MARK}%s" "$(pwd -W 2>/dev/null || printf "%s" "$PWD")"; exit $rc' EXIT\n${command}`
+    : `trap 'rc=$?; printf "\\n${MARK}%s" "$PWD"; exit $rc' EXIT\n${command}`
+
+const pwshScript = (command: string): string =>
+  '[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);' +
+  '$global:LASTEXITCODE=0;try{\n' +
+  command +
+  '\n}finally{[Console]::Out.Write("`n' +
+  MARK +
+  '$((Get-Location).ProviderPath)")};' +
+  'if($LASTEXITCODE -ne 0){exit $LASTEXITCODE};if(-not $?){exit 1}'
+
+const invocation = (backend: Backend, command: string): readonly [string, ReadonlyArray<string>] => {
+  if (backend.kind === 'bash' || backend.kind === 'sh') return [backend.file, ['-c', bashScript(command)]]
+  if (backend.kind === 'pwsh')
+    return [
+      backend.file,
+      [
+        '-NoLogo',
+        '-NoProfile',
+        '-NonInteractive',
+        '-EncodedCommand',
+        Buffer.from(pwshScript(command), 'utf16le').toString('base64'),
+      ],
+    ]
+  return [backend.file, ['/d', '/s', '/c', `"${command}"`]]
+}
+
+const clean = (text: string): string => text.replace(/\r\n?/g, '\n')
+
+const msysToWindows = (path: string): string => {
+  if (platform !== 'win32') return path
+  const drive = /^\/([A-Za-z])(?:\/(.*))?$/.exec(path)
+  return drive === null ? path : `${(drive[1] ?? '').toUpperCase()}:/${drive[2] ?? ''}`
+}
+
+const sameCwd = (left: string, right: string): boolean =>
+  platform === 'win32' ? resolve(left).toLowerCase() === resolve(right).toLowerCase() : resolve(left) === resolve(right)
 
 const settle = (stdout: string, stderr: string, exitCode: number, durationMs: number, cwd: string): Spawned => {
-  const cut = stdout.lastIndexOf(`\n${MARK}`)
-  return cut === -1
-    ? new Spawned({ stdout, stderr, exitCode, durationMs, cwd })
-    : new Spawned({
-        stdout: stdout.slice(0, cut).replace(/\n$/, ''),
-        stderr,
-        exitCode,
-        durationMs,
-        cwd: stdout.slice(cut + 2),
-      })
+  const cleanOut = clean(stdout)
+  const cut = cleanOut.lastIndexOf(`\n${MARK}`)
+  if (cut === -1) return new Spawned({ stdout: cleanOut, stderr: clean(stderr), exitCode, durationMs, cwd })
+  return new Spawned({
+    stdout: cleanOut.slice(0, cut).replace(/\n$/, ''),
+    stderr: clean(stderr),
+    exitCode,
+    durationMs,
+    cwd: sameCwd(msysToWindows(cleanOut.slice(cut + 2)), cwd) ? cwd : msysToWindows(cleanOut.slice(cut + 2)),
+  })
 }
 
 class ShellPort extends Context.Service<ShellPort>()('uncat/shell/ShellPort', {
@@ -65,9 +201,14 @@ class ShellPort extends Context.Service<ShellPort>()('uncat/shell/ShellPort', {
     run: (command: string, cwd: string, ms: number): Effect.Effect<Spawned, Fault> =>
       Effect.tryPromise({
         try: async () => {
-          const [file, args] = invocation(command)
+          const backend = await resolveShell()
+          const [file, args] = invocation(backend, command)
           try {
-            const result = await spawn(file, args, { cwd, timeout: ms })
+            const result = await spawn(file, args, {
+              cwd,
+              timeout: ms,
+              ...(platform === 'win32' && backend.kind === 'cmd' ? { windowsVerbatimArguments: true } : {}),
+            })
             return settle(result.stdout, result.stderr, 0, result.durationMs, cwd)
           } catch (error) {
             if (error instanceof SubprocessError && error.exitCode !== undefined) {

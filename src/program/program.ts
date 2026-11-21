@@ -23,6 +23,8 @@ import {
   Signal,
   Source,
   Spawned,
+  WalkOptions,
+  WalkResult,
 } from './model.ts'
 
 export class Program {
@@ -53,7 +55,11 @@ export class Program {
   declare chunks: (text: string) => ReadonlyArray<Chunk>
   declare locate: (path: string) => Effect.Effect<string | undefined>
   declare open: (path: string) => Effect.Effect<Source, Fault>
-  declare walk: (pattern: string, cwd: string, ignore: boolean) => Effect.Effect<ReadonlyArray<string>, Fault>
+  declare walk: (
+    pattern: string,
+    cwd: string,
+    options: WalkOptions,
+  ) => Effect.Effect<WalkResult, Fault>
   declare spawn: (command: string) => Effect.Effect<Spawned, Fault>
   declare diagnose: (fault: Fault) => Effect.Effect<Fault>
   declare finalize: (text: string) => Effect.Effect<string>
@@ -97,7 +103,7 @@ export const base = (): Program =>
     chunks: () => [],
     locate: () => Effect.succeed(undefined),
     open: missing('file access'),
-    walk: missing('directory walking'),
+    walk: (pattern) => missing('directory walking')(pattern),
     spawn: missing('subprocess execution'),
     diagnose: Effect.succeed,
     finalize: Effect.succeed,

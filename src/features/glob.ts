@@ -1,15 +1,18 @@
 /*
  * Glob tokens that fan out into one source per matching file, honouring
- * ignore rules unless the pattern is anchored explicitly, and lending the same
- * filesystem walk to every feature that needs to enumerate files.
+ * ignore rules unless the pattern is anchored explicitly, and lending a time,
+ * directory and entry budgeted filesystem walk to every feature that needs to
+ * enumerate files, breadth-first so drive roots stay useful when truncated.
  */
-import { readFile } from 'node:fs/promises'
+import { Dirent, readdir } from 'node:fs'
+import { readdir as list, readFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { Context, Effect, Layer, Schema, SchemaGetter } from 'effect'
+import { performance } from 'node:perf_hooks'
+import { Context, Effect, Layer, Predicate, Schema, SchemaGetter } from 'effect'
 import ignore from 'ignore'
 import { glob } from 'tinyglobby'
 import { Ambient } from '../kernel/index.ts'
-import { Body, Fault, quoted } from '../program/model.ts'
+import { Body, Fault, quoted, WalkOptions, WalkResult } from '../program/model.ts'
 import { Feature, defineFeature, owns } from '../program/program.ts'
 
 const NAME = 'glob'
@@ -21,6 +24,215 @@ const ATOM = String.raw`(?:${CHAR}|\{[^{}\s]*\}|\.(?=[\p{L}\p{N}_~+%@*?\[{./-])|
 const PATTERN = String.raw`(?!\[)(?=(?:[A-Za-z]:(?=[\\/]))?${ATOM}*?[*?{\[])(?:[A-Za-z]:(?=[\\/]))?${ATOM}+`
 
 const LIMIT = 5_000
+
+const DRIVE = /^[A-Za-z]:[\\/]/
+
+const pruned = (name: string): boolean => name === '.git' || name === 'node_modules'
+
+const isInside = (root: string, candidate: string): boolean => {
+  const rel = relative(root, candidate)
+  return !rel.startsWith('..') && !isAbsolute(rel)
+}
+
+type Matcher = ReturnType<typeof ignore>
+
+/*
+ * Ignore knowledge for one walk: ancestor .gitignore matchers loaded once at
+ * start plus per-directory matchers loaded only when readdir actually reports
+ * a .gitignore entry, so huge trees never pay for rules that do not exist.
+ */
+class Rules {
+  private readonly matchers: Array<[string, Matcher]> = []
+  private readonly seen = new Map<string, Promise<Matcher | null>>()
+
+  private load(directory: string): Promise<Matcher | null> {
+    const pending = this.seen.get(directory)
+    if (pending !== undefined) return pending
+    const started = readFile(join(directory, '.gitignore'), 'utf8')
+      .then((text) => ignore().add(text))
+      .catch(() => null)
+    this.seen.set(directory, started)
+    void started.then((matcher) => {
+      if (matcher !== null) this.matchers.push([directory, matcher])
+    })
+    return started
+  }
+
+  static async create(root: string, from: string, respect: boolean): Promise<Rules> {
+    const rules = new Rules()
+    if (!respect) return rules
+    for (let current = resolve(from); ; current = dirname(current)) {
+      await rules.load(current)
+      if (current === root || dirname(current) === current || !isInside(root, current)) break
+    }
+    return rules
+  }
+
+  async adopt(directory: string, entries: ReadonlyArray<Dirent>): Promise<void> {
+    if (!entries.some((entry) => entry.isFile() && entry.name === '.gitignore')) return
+    await this.load(directory)
+  }
+
+  keeps(directory: string, name: string, folder: boolean): boolean {
+    const full = join(directory, name)
+    return this.matchers.every(([base, matcher]) => {
+      const rel = relative(base, full).split(sep).join('/')
+      return rel.startsWith('..') || isAbsolute(rel) || rel === '' || !matcher.ignores(folder ? `${rel}/` : rel)
+    })
+  }
+}
+
+type Budget = {
+  readonly deadline: number
+  visited: number
+  entries: number
+  truncated: boolean
+}
+
+/*
+ * Level-by-level enumeration for whole-tree patterns, bounded on files,
+ * directories, entries and wall-clock time, that still records every folder
+ * it sees so a truncated drive root renders its full top-level shape.
+ */
+const breadth = async (options: WalkOptions, cwd: string, root: string, respect: boolean): Promise<WalkResult> => {
+  const rules = await Rules.create(root, cwd, respect)
+  const files: Array<string> = []
+  const directories: Array<string> = []
+  const budget: Budget = { deadline: performance.now() + options.timeoutMs, visited: 0, entries: 0, truncated: false }
+  let frontier: ReadonlyArray<string> = [resolve(cwd)]
+  while (frontier.length > 0 && !budget.truncated) {
+    const wave = frontier
+    const next: Array<string> = []
+    for (let index = 0; index < wave.length; index += 1) {
+      if (budget.truncated || budget.visited >= options.maxDirs || performance.now() >= budget.deadline) {
+        budget.truncated = true
+        break
+      }
+      const dir = wave[index] ?? ''
+      budget.visited += 1
+      let entries: ReadonlyArray<Dirent> = []
+      try {
+        entries = await list(dir, { withFileTypes: true })
+      } catch {
+        continue
+      }
+      if (respect) await rules.adopt(dir, entries)
+      for (const entry of entries) {
+        budget.entries += 1
+        if (budget.entries > options.maxEntries || performance.now() >= budget.deadline) {
+          budget.truncated = true
+          break
+        }
+        if (entry.isSymbolicLink()) continue
+        if (respect && pruned(entry.name)) continue
+        if (respect && !rules.keeps(dir, entry.name, entry.isDirectory())) continue
+        if (entry.isDirectory()) {
+          directories.push(join(dir, entry.name))
+          next.push(join(dir, entry.name))
+        } else if (entry.isFile()) {
+          if (files.length >= options.limit) {
+            budget.truncated = true
+            break
+          }
+          files.push(join(dir, entry.name))
+        }
+      }
+    }
+    if (budget.truncated) directories.push(...wave)
+    frontier = next
+  }
+  return new WalkResult({ files: files.toSorted(), directories: directories.toSorted(), truncated: budget.truncated })
+}
+
+type ReaddirCallback = (error: NodeJS.ErrnoException | null, entries: ReadonlyArray<Dirent>) => void
+
+const isCallback = (value: unknown): value is ReaddirCallback => Predicate.isFunction(value)
+
+const passthrough = (args: ReadonlyArray<unknown>): unknown => {
+  const callback = [args[2], args[1], args[0]].find(isCallback)
+  if (isCallback(callback)) callback(null, [])
+  return undefined
+}
+
+/*
+ * Pattern-matched enumeration through tinyglobby, with the callback readdir
+ * proxied so entry, directory and time budgets abort the crawl even while a
+ * slow drive read is in flight, and ignored folders pruned before tinyglobby
+ * descends into them, keeping drive-sized globs instant and bounded.
+ */
+const patterned = async (options: WalkOptions, pattern: string, cwd: string, root: string): Promise<WalkResult> => {
+  const rules = await Rules.create(root, cwd, options.respect)
+  const controller = new AbortController()
+  const budget: Budget = { deadline: performance.now() + options.timeoutMs, visited: 0, entries: 0, truncated: false }
+  const budgeted: typeof readdir = new Proxy(readdir, {
+    apply(_target, _thisArg, rawArgs: ReadonlyArray<unknown>) {
+      const args: ReadonlyArray<unknown> = rawArgs
+      const callback = args[2] ?? args[1]
+      if (!isCallback(callback)) return passthrough(args)
+      const deliver: ReaddirCallback = (error, entries) => callback(error, entries)
+      const dir = Predicate.isString(args[0]) ? args[0] : '.'
+      if (controller.signal.aborted) {
+        deliver(null, [])
+        return undefined
+      }
+      budget.visited += 1
+      if (budget.visited > options.maxDirs || performance.now() >= budget.deadline) {
+        budget.truncated = true
+        controller.abort()
+        deliver(null, [])
+        return undefined
+      }
+      void (async () => {
+        let entries: ReadonlyArray<Dirent> = []
+        try {
+          entries = await list(dir, { withFileTypes: true })
+        } catch {
+          deliver(null, [])
+          return
+        }
+        await rules.adopt(dir, entries)
+        const kept: Array<Dirent> = []
+        for (const entry of entries) {
+          budget.entries += 1
+          if (budget.entries > options.maxEntries || performance.now() >= budget.deadline) {
+            budget.truncated = true
+            controller.abort()
+            break
+          }
+          if (entry.isSymbolicLink()) continue
+          if (options.respect) {
+            if (pruned(entry.name)) continue
+            if (!rules.keeps(dir, entry.name, entry.isDirectory())) continue
+          }
+          kept.push(entry)
+        }
+        deliver(null, budget.truncated ? [] : kept)
+      })()
+      return undefined
+    },
+  })
+  let matched: ReadonlyArray<string> = []
+  try {
+    matched = await glob(pattern, {
+      cwd,
+      absolute: true,
+      dot: true,
+      expandDirectories: false,
+      followSymbolicLinks: false,
+      ignore: options.respect ? ['**/.git/**', '**/node_modules/**'] : [],
+      signal: controller.signal,
+      fs: { readdir: budgeted },
+    })
+  } catch (error) {
+    if (!controller.signal.aborted && !budget.truncated) throw error
+    budget.truncated = true
+  }
+  return new WalkResult({
+    files: matched.slice(0, options.limit).toSorted(),
+    directories: [],
+    truncated: budget.truncated || matched.length > options.limit,
+  })
+}
 
 class GlobToken extends Schema.Class<GlobToken>('uncat/glob/GlobToken')({
   pattern: Schema.String.check(
@@ -39,57 +251,14 @@ const syntaxCodec = Schema.String.pipe(
   }),
 )
 
-const rules = async (
-  from: string,
-  root: string,
-  files: ReadonlyArray<string>,
-): Promise<ReadonlyArray<readonly [string, string]>> => {
-  const directories = new Set<string>()
-  for (let current = resolve(from); ; current = dirname(current)) {
-    directories.add(current)
-    if (current === root || dirname(current) === current || !current.startsWith(root)) break
-  }
-  for (const file of files) {
-    for (let current = dirname(resolve(file)); !directories.has(current); current = dirname(current)) {
-      directories.add(current)
-      if (dirname(current) === current || !current.startsWith(root)) break
-    }
-  }
-  const found = await Promise.all(
-    [...directories].map((directory) =>
-      readFile(join(directory, '.gitignore'), 'utf8').then(
-        (text) => [directory, text] as const,
-        () => undefined,
-      ),
-    ),
-  )
-  return found.filter((entry) => entry !== undefined)
-}
-
 class GlobPort extends Context.Service<GlobPort>()('uncat/glob/GlobPort', {
   make: Effect.sync(() => ({
-    walk: (pattern: string, cwd: string, root: string, respect: boolean): Effect.Effect<ReadonlyArray<string>, Fault> =>
+    walk: (pattern: string, cwd: string, root: string, options: WalkOptions): Effect.Effect<WalkResult, Fault> =>
       Effect.tryPromise({
-        try: async () => {
-          const files = await glob(pattern, {
-            cwd,
-            absolute: true,
-            dot: true,
-            ignore: respect ? ['**/.git/**', '**/node_modules/**'] : [],
-          })
-          if (!respect) return files.toSorted()
-          const filters = (await rules(cwd, root, files)).map(
-            ([directory, text]) => [directory, ignore().add(text)] as const,
-          )
-          return files
-            .filter((file) =>
-              filters.every(([directory, matcher]) => {
-                const path = relative(directory, file).split(sep).join('/')
-                return path.startsWith('..') || !matcher.ignores(path)
-              }),
-            )
-            .toSorted()
-        },
+        try: async () =>
+          pattern === '**/*' && options.breadthFirst
+            ? await breadth(options, cwd, root, options.respect)
+            : await patterned(options, pattern, cwd, root),
         catch: (cause) =>
           new Fault({ code: 'glob', message: `cannot walk ${pattern}`, subject: pattern, hint: String(cause) }),
       }),
@@ -98,8 +267,19 @@ class GlobPort extends Context.Service<GlobPort>()('uncat/glob/GlobPort', {
   static readonly layer: Layer.Layer<GlobPort> = Layer.unwrap(Effect.sync(() => Layer.effect(GlobPort, GlobPort.make)))
 }
 
-const anchored = (pattern: string): boolean =>
-  pattern.startsWith('./') || isAbsolute(pattern) || /^[A-Za-z]:[\\/]/.test(pattern)
+const anchored = (pattern: string): boolean => pattern.startsWith('./')
+
+const splitAbsolute = (pattern: string): readonly [string, string] | undefined => {
+  if (DRIVE.test(pattern)) {
+    const tail = pattern.slice(3).replace(/^\/+/, '').replaceAll('\\', '/')
+    return [`${pattern.slice(0, 2)}/`, tail === '' ? '**/*' : tail]
+  }
+  if (isAbsolute(pattern)) {
+    const tail = pattern.replace(/^\/+/, '')
+    return ['/', tail === '' ? '**/*' : tail]
+  }
+  return undefined
+}
 
 export const feature: Feature = defineFeature({
   name: NAME,
@@ -121,11 +301,11 @@ export const feature: Feature = defineFeature({
         samples: [new GlobToken({ pattern: 'path/**/*' }), new GlobToken({ pattern: './*' })],
       }),
     ],
-    walk: (pattern, cwd, respect) =>
+    walk: (pattern, cwd, options) =>
       Effect.gen(function* () {
         const frame = yield* Ambient.Current
         const port = yield* GlobPort
-        return yield* port.walk(pattern, cwd, frame.root, respect)
+        return yield* port.walk(pattern, cwd, frame.root, options)
       }).pipe(Effect.provide(GlobPort.layer)),
     interpret: (node) => {
       const token = node.payload
@@ -133,11 +313,32 @@ export const feature: Feature = defineFeature({
         ? Effect.gen(function* () {
             const frame = yield* Ambient.Current
             const { pattern } = token
-            const respect = !anchored(pattern)
-            const nearby = frame.scope === frame.root ? [] : yield* self.walk(pattern, frame.scope, respect)
-            const files =
-              nearby.length > 0 ? nearby : yield* self.walk(pattern, isAbsolute(pattern) ? '/' : frame.root, respect)
-            if (files.length === 0) {
+            const options = new WalkOptions({
+              limit: LIMIT + 1,
+              maxDirs: 2_000,
+              maxEntries: 25_000,
+              timeoutMs: 1_500,
+              breadthFirst: false,
+              respect: !anchored(pattern),
+            })
+            const absolute = splitAbsolute(pattern)
+            let result: WalkResult | undefined
+            if (absolute === undefined && frame.scope !== frame.root) {
+              result = yield* self.walk(pattern, frame.scope, options)
+            }
+            if (result === undefined || (result.files.length === 0 && !result.truncated)) {
+              const [walkCwd, walkPattern] = absolute ?? [frame.root, pattern]
+              result = yield* self.walk(walkPattern, walkCwd, options)
+            }
+            if (result.truncated || result.files.length > LIMIT) {
+              return yield* new Fault({
+                code: 'too-many',
+                message: `${pattern} exceeded the traversal budget`,
+                subject: pattern,
+                hint: `narrow it below ${LIMIT} files`,
+              })
+            }
+            if (result.files.length === 0) {
               return yield* new Fault({
                 code: 'no-match',
                 message: `${pattern} matched no files`,
@@ -145,15 +346,7 @@ export const feature: Feature = defineFeature({
                 hint: 'check the pattern or your ignore rules',
               })
             }
-            if (files.length > LIMIT) {
-              return yield* new Fault({
-                code: 'too-many',
-                message: `${pattern} matched ${files.length} files`,
-                subject: pattern,
-                hint: `narrow it below ${LIMIT}`,
-              })
-            }
-            return yield* Effect.forEach(files, (file) => self.open(resolve(file)), { concurrency: 16 })
+            return yield* Effect.forEach(result.files, (file) => self.open(resolve(file)), { concurrency: 16 })
           })
         : base.interpret(node)
     },

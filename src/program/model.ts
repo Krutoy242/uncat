@@ -9,6 +9,21 @@ import { Ahead, Ambient } from '../kernel/index.ts'
 
 export class Span extends Data.Class<{ readonly start: number; readonly end: number }> {}
 
+export class WalkOptions extends Data.Class<{
+  readonly limit: number
+  readonly maxDirs: number
+  readonly maxEntries: number
+  readonly timeoutMs: number
+  readonly breadthFirst: boolean
+  readonly respect: boolean
+}> {}
+
+export class WalkResult extends Data.Class<{
+  readonly files: ReadonlyArray<string>
+  readonly directories: ReadonlyArray<string>
+  readonly truncated: boolean
+}> {}
+
 export class Meta extends Data.Class<{
   readonly id: string
   readonly feature: string

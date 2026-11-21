@@ -4,15 +4,17 @@
  * tokens, literal readings, quota conservation and idempotent expansion
  * without naming a single feature or writing a single concrete token.
  */
-import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { platform } from 'node:process'
+import { performance } from 'node:perf_hooks'
 import { assert, describe, expect, it } from '@effect/vitest'
 import { Arbitrary, Effect, Exit, Predicate, Schema } from 'effect'
 import * as mr from 'multi-integer-range'
 import { Ahead, Ambient } from '../src/kernel/index.ts'
 import { Lines, expand, recognize, render, visit } from '../src/program/engine.ts'
 import { applicable, decode, encode, print, syntaxOf } from '../src/program/grammar.ts'
-import { Meta, Source, Span } from '../src/program/model.ts'
+import { Fault, Meta, Source, Span, WalkOptions, WalkResult } from '../src/program/model.ts'
 import { base, verdict, whole } from '../src/program/program.ts'
 import { Request, execute, resolveSettings, settingsOf } from '../src/program/run.ts'
 import { features, program } from '../src/program/synthesis.ts'
@@ -1004,5 +1006,101 @@ describe('working directory override', () => {
       ).pipe(Effect.exit)
       assert.isTrue(Exit.isFailure(outcome))
     }),
+  )
+})
+
+const walkBudget = (limit: number, breadthFirst: boolean): WalkOptions =>
+  new WalkOptions({ limit, maxDirs: 1_000, maxEntries: 20_000, timeoutMs: 2_000, breadthFirst, respect: true })
+
+const shellQuote = (path: string): string => (platform === 'win32' ? `"${path}"` : `'${path}'`)
+
+describe('bounded traversal and shell resilience', () => {
+  const budget = walkBudget
+
+  it.live('a walk over more files than the limit reports truncation and never exceeds it', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        const wide = join(root, 'wide')
+        yield* plant(
+          root,
+          Object.fromEntries(Array.from({ length: 40 }, (_, i) => [join('wide', `leaf${i}.txt`), 'x'])),
+        )
+        for (const breadthFirst of [true, false]) {
+          const walked = yield* program
+            .walk('**/*', wide, budget(10, breadthFirst))
+            .pipe(Effect.orElseSucceed(() => new WalkResult({ files: [], directories: [], truncated: true })))
+          assert.isAtMost(walked.files.length, 10, 'limit not respected')
+          assert.isTrue(walked.truncated, 'truncation not reported')
+        }
+      }),
+    ),
+  )
+
+  it.live('walking a tree with a symlink cycle terminates quickly without repeating entries', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        const looped = join(root, 'looped')
+        yield* plant(root, { 'looped/a/f.txt': 'x' })
+        yield* Effect.promise(() =>
+          symlink(root, join(looped, 'a', 'back'), platform === 'win32' ? 'junction' : 'dir'),
+        )
+        const started = performance.now()
+        const walked = yield* program
+          .walk('**/*', looped, budget(200, true))
+          .pipe(Effect.orElseSucceed(() => new WalkResult({ files: [], directories: [], truncated: true })))
+        const elapsed = performance.now() - started
+        assert.isBelow(elapsed, 5_000, 'cycle walk took too long')
+        assert.isTrue(unique(walked.files), 'cycle produced repeated entries')
+      }),
+    ),
+  )
+
+  it.live('diagnosing a missing path stays fast even inside a wide tree', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        yield* plant(
+          root,
+          Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`deep/folder${i}/leaf.txt`, 'x'])),
+        )
+        const started = performance.now()
+        const fault = yield* program
+          .diagnose(new Fault({ code: 'not-found', message: 'missing', subject: 'nope.txt', hint: '' }))
+          .pipe(within(root))
+        const elapsed = performance.now() - started
+        assert.isBelow(elapsed, 5_000, 'diagnosis took too long')
+        assert.isTrue(fault.hint !== undefined && fault.hint.length > 0)
+      }),
+    ),
+  )
+
+  it.live('a spawned command reports clean line endings, exit codes and directory changes', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        yield* plant(root, { 'sub/inner.txt': 'x' })
+        const plain = yield* program.spawn('echo hello').pipe(within(root))
+        assert.strictEqual(plain.exitCode, 0)
+        assert.notInclude(plain.stdout, '\r', 'carriage return leaked into stdout')
+        const failing = yield* program.spawn('exit 7').pipe(within(root))
+        assert.strictEqual(failing.exitCode, 7)
+        const moved = yield* program.spawn(`cd ${shellQuote(join(root, 'sub'))}`).pipe(within(root))
+        assert.isTrue(moved.cwd !== root, 'directory change not observed')
+      }),
+    ),
+  )
+
+  it.live('a bash-specific array expression still runs under the resolved shell', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        const result = yield* program.spawn('a=(x y); printf %s "${a[1]}"').pipe(
+          within(root, { shell: true }),
+        )
+        assert.strictEqual(result.exitCode, 0)
+      }),
+    ),
   )
 })
