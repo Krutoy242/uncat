@@ -9,8 +9,8 @@ import { text as readAll } from 'node:stream/consumers'
 import { Clock, Data, Effect, Layer, Schema } from 'effect'
 import { Ambient } from '../kernel/index.ts'
 import { diagnostics, expand, render, visit } from './engine.ts'
-import { Chunk, Fault, OutputFile, Outcome, Presenter, Report, Setting, Signal, value } from './model.ts'
-import { Program } from './program.ts'
+import { Chunk, Fault, OutputFile, Outcome, Report, Setting, Signal } from './model.ts'
+import { ActivePresenter, Program } from './program.ts'
 
 export class Request extends Data.Class<{
   readonly input: string | undefined
@@ -20,38 +20,7 @@ export class Request extends Data.Class<{
   readonly present: boolean
 }> {}
 
-const mode = value({
-  key: 'mode',
-  description: 'Presentation: auto, raw, or any registered presenter',
-  placeholder: '<mode>',
-  codec: Schema.String,
-  fallback: 'auto',
-})
-
-export const settingsOf = (program: Program): ReadonlyArray<Setting<unknown>> => [mode, ...program.settings]
-
-const fault = (code: string, message: string, subject: string, hint: string): Fault =>
-  new Fault({ code, message, subject, hint })
-
-const measure = (text: string): { readonly bytes: number; readonly chars: number; readonly lines: number } => ({
-  bytes: Buffer.byteLength(text),
-  chars: text.length,
-  lines: text === '' ? 0 : text.split('\n').length,
-})
-
-const raw = new Presenter({
-  name: 'raw',
-  skeleton: false,
-  auto: () => true,
-  present: (outcome) =>
-    Effect.sync(() => {
-      if (outcome.toStdout) process.stdout.write(outcome.text.endsWith('\n') ? outcome.text : `${outcome.text}\n`)
-      else for (const output of outcome.report.outputs) process.stdout.write(`${output.path}\n`)
-      for (const diagnostic of outcome.report.diagnostics) {
-        process.stderr.write(`uncat: ${diagnostic.message}${diagnostic.hint === '' ? '' : ` (${diagnostic.hint})`}\n`)
-      }
-    }),
-})
+const settingsOf = (program: Program): ReadonlyArray<Setting<unknown>> => program.settings
 
 export const resolveSettings: (
   program: Program,
@@ -82,24 +51,14 @@ export const resolveSettings: (
   return Object.fromEntries(entries)
 })
 
-const choose = (program: Program, settings: Readonly<Record<string, unknown>>): Effect.Effect<Presenter, Fault> => {
-  const all = [...program.presenters, raw]
-  const name = settings['mode']
-  const chosen =
-    name === 'auto'
-      ? (all.find((presenter) => presenter.auto(settings)) ?? raw)
-      : all.find((presenter) => presenter.name === name)
-  return chosen === undefined
-    ? Effect.fail(
-        fault(
-          'unknown-mode',
-          `unknown mode "${String(name)}"`,
-          String(name),
-          `use auto, ${all.map((presenter) => presenter.name).join(', ')}`,
-        ),
-      )
-    : Effect.succeed(chosen)
-}
+const fault = (code: string, message: string, subject: string, hint: string): Fault =>
+  new Fault({ code, message, subject, hint })
+
+const measure = (text: string): { readonly bytes: number; readonly chars: number; readonly lines: number } => ({
+  bytes: Buffer.byteLength(text),
+  chars: text.length,
+  lines: text === '' ? 0 : text.split('\n').length,
+})
 
 const defaultTarget = (path: string): string => {
   const extension = extname(path)
@@ -173,21 +132,11 @@ export const run: (program: Program, request: Request) => Effect.Effect<Outcome,
 ) {
   const started = yield* Clock.currentTimeMillis
   const settings = yield* resolveSettings(program, request.settings)
-  const presenter = yield* choose(program, settings)
-  const root = yield* program.workdir(process.cwd()).pipe(
-    Effect.provideService(
-      Ambient.Current,
-      new Ambient.Frame({ correlationId: 'u', scope: '', root: '', depth: 0, lineage: [], settings }),
-    ),
-  )
-  const frame = new Ambient.Frame({
-    correlationId: 'u',
-    scope: root,
-    root,
-    depth: 0,
-    lineage: [],
-    settings: { ...settings, mode: request.present ? presenter.name : 'silent' },
-  })
+  const bootstrap = new Ambient.Frame({ correlationId: 'u', scope: '', root: '', depth: 0, lineage: [], settings })
+  const presenter = yield* program.selectPresenter().pipe(Effect.provideService(Ambient.Current, bootstrap))
+  const root = yield* program.workdir(process.cwd()).pipe(Effect.provideService(Ambient.Current, bootstrap))
+  const frame = new Ambient.Frame({ correlationId: 'u', scope: root, root, depth: 0, lineage: [], settings })
+  const active = request.present ? presenter : undefined
   const outcome = yield* Effect.gen(function* () {
     const input = yield* origin(program, request, root)
     return yield* Effect.gen(function* () {
@@ -245,7 +194,10 @@ export const run: (program: Program, request: Request) => Effect.Effect<Outcome,
       )
       return new Outcome({ text, report, toStdout: input.target === undefined })
     }).pipe(Ambient.within({ scope: input.scope, lineage: input.identity === '' ? [] : [input.identity] }))
-  }).pipe(Effect.provideService(Ambient.Current, frame))
+  }).pipe(
+    Effect.provideService(Ambient.Current, frame),
+    Effect.provideService(ActivePresenter, active),
+  )
   if (request.present) yield* presenter.present(outcome).pipe(Effect.provideService(Ambient.Current, frame))
   return outcome
 })

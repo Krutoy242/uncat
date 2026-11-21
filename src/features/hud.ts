@@ -11,7 +11,7 @@ import { init, renderToAnsi } from 'md4x/standalone'
 import { hasTTY, isCI } from 'std-env'
 import { Ambient } from '../kernel/index.ts'
 import { Outcome, Presenter, Signal } from '../program/model.ts'
-import { Feature, defineFeature } from '../program/program.ts'
+import { Feature, defineFeature, requirePort } from '../program/program.ts'
 
 const NAME = 'hud'
 
@@ -198,15 +198,23 @@ const makeHudPort = () => {
       erase()
       return board.lines(stream.columns || 80, Number.MAX_SAFE_INTEGER)
     },
+    dispose: (): void => {
+      stopTimer()
+      erase()
+    },
   }
 }
 
-let hudService: ReturnType<typeof makeHudPort> | undefined
-
 class HudPort extends Context.Service<HudPort>()('uncat/hud/HudPort', {
-  make: Effect.sync(() => (hudService ??= makeHudPort())),
+  make: Effect.sync(() => makeHudPort()),
 }) {
-  static readonly layer: Layer.Layer<HudPort> = Layer.unwrap(Effect.sync(() => Layer.effect(HudPort, HudPort.make)))
+  static readonly layer: Layer.Layer<HudPort> = Layer.effect(
+    HudPort,
+    Effect.acquireRelease(
+      Effect.sync(() => makeHudPort()),
+      (port) => Effect.sync(() => port.dispose()),
+    ),
+  )
 }
 
 let markdownReady: Promise<void> | undefined
@@ -244,25 +252,22 @@ export const feature: Feature = defineFeature({
   name: NAME,
   refine: (_, base) => ({
     layers: [...base.layers, HudPort.layer, MarkdownPort.layer],
-    observe: (signal) =>
-      Effect.gen(function* () {
-        yield* base.observe(signal)
-        const frame = yield* Ambient.Current
-        if (frame.settings['mode'] !== NAME) return
-        const port = yield* HudPort
-        port.push(signal)
-      }).pipe(Effect.provide(HudPort.layer)),
     presenters: [
       ...base.presenters,
       new Presenter({
         name: NAME,
+        priority: 50,
         skeleton: false,
-        auto: () => hasTTY && (process.stderr.isTTY ?? false) && !isCI,
+        auto: Effect.succeed(hasTTY && (process.stderr.isTTY ?? false) && !isCI),
+        observe: (signal) =>
+          Effect.map(requirePort(HudPort), (port) => {
+            port.push(signal)
+          }),
         present: (outcome) =>
           Effect.gen(function* () {
             const frame = yield* Ambient.Current
-            const hud = yield* HudPort
-            const markdown = yield* MarkdownPort
+            const hud = yield* requirePort(HudPort)
+            const markdown = yield* requirePort(MarkdownPort)
             const rendered = yield* markdown.render(summary(outcome, frame.root))
             const tree = hud.settle()
             if (outcome.toStdout) process.stdout.write(outcome.text.endsWith('\n') ? outcome.text : `${outcome.text}\n`)
@@ -279,7 +284,7 @@ export const feature: Feature = defineFeature({
                 : paint('red', `✖ ${outcome.report.diagnostics.length} unresolved`),
               { output },
             )
-          }).pipe(Effect.provide(HudPort.layer), Effect.provide(MarkdownPort.layer)),
+          }),
       }),
     ],
   }),

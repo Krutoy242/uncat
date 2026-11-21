@@ -6,7 +6,7 @@ import { realpath, stat } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { Context, Effect, Layer, Schema } from 'effect'
 import { Fault, value } from '../program/model.ts'
-import { Feature, defineFeature } from '../program/program.ts'
+import { Feature, defineFeature, requirePort } from '../program/program.ts'
 
 const dir = value({
   key: 'cwd',
@@ -36,14 +36,15 @@ class DirPort extends Context.Service<DirPort>()('uncat/workdir/DirPort', {
 export const feature: Feature = defineFeature({
   name: 'workdir',
   refine: (_, base) => ({
+    layers: [...base.layers, DirPort.layer],
     settings: [...base.settings, dir],
     workdir: (start) =>
       Effect.gen(function* () {
         const from = yield* base.workdir(start)
         const wanted = yield* dir.read
         if (wanted === '') return from
-        const port = yield* DirPort
+        const port = yield* requirePort(DirPort)
         return yield* port.enter(resolve(from, wanted))
-      }).pipe(Effect.provide(DirPort.layer)),
+      }),
   }),
 })

@@ -79,6 +79,14 @@ describe('architecture', () => {
     }),
   )
 
+  it.effect('features reach their ports only through the shared provision channel', () =>
+    Effect.gen(function* () {
+      for (const { file, text } of (yield* sources).filter((source) => source.file.startsWith('src/features/'))) {
+        assert.notMatch(text, /\bEffect\.provide\s*\(/, `${file}: local Effect.provide in a feature`)
+      }
+    }),
+  )
+
   it.effect('every source opens with a single wrapped sentence', () =>
     Effect.gen(function* () {
       for (const { file, text } of yield* sources) {

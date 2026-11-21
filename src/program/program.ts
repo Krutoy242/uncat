@@ -1,9 +1,10 @@
 /*
  * Extension-slot record of the text-expansion program family together with
- * its neutral base, so every feature can refine named slots while the default
- * behaviour stays an inert identity that knows no concrete syntax or format.
+ * its neutral base, the ports every feature must reach through one shared
+ * provision channel, and the references carrying the active presenter and
+ * tentative resolution mode.
  */
-import { Effect, Layer, Schema } from 'effect'
+import { Context, Effect, Layer, Option, Schema } from 'effect'
 import * as mr from 'multi-integer-range'
 import { Ahead } from '../kernel/index.ts'
 import {
@@ -26,7 +27,6 @@ import {
   WalkOptions,
   WalkResult,
 } from './model.ts'
-
 export class Program {
   declare traits: Readonly<Record<string, 'parallel' | 'sequential'>>
   declare settings: ReadonlyArray<Setting<unknown>>
@@ -71,10 +71,34 @@ export class Program {
     source: Source,
   ) => <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
   declare workdir: (start: string) => Effect.Effect<string, Fault>
+  declare selectPresenter: () => Effect.Effect<Presenter, Fault>
   constructor(slots: Program) {
     Object.assign(this, slots)
   }
 }
+
+export const ActivePresenter: Context.Reference<Presenter | undefined> = Context.Reference<Presenter | undefined>(
+  'uncat/program/ActivePresenter',
+  { defaultValue: () => undefined },
+)
+
+export const Tentative: Context.Reference<boolean> = Context.Reference<boolean>('uncat/program/Tentative', {
+  defaultValue: () => false,
+})
+
+export const silentPresenter: Presenter = new Presenter({
+  name: 'silent',
+  priority: -Infinity,
+  skeleton: false,
+  auto: Effect.succeed(false),
+  observe: () => Effect.void,
+  present: () => Effect.void,
+})
+
+export const requirePort = <Id, S>(service: Context.Key<Id, S>): Effect.Effect<S> =>
+  Effect.flatMap(Effect.serviceOption(service), (found) =>
+    Option.isSome(found) ? Effect.succeed(found.value) : Effect.die(new Error(`missing port layer "${service.key}"`)),
+  )
 
 const missing = (capability: string) => (subject: string) =>
   Effect.fail(new Fault({ code: 'unsupported', message: `no feature provides ${capability}`, subject, hint: '' }))
@@ -109,9 +133,11 @@ export const base = (): Program =>
     finalize: Effect.succeed,
     split: (text) => Effect.succeed([text]),
     name: (target) => target,
-    observe: () => Effect.void,
+    observe: (signal) =>
+      Effect.flatMap(ActivePresenter, (active) => (active === undefined ? Effect.void : active.observe(signal))),
     nest: () => (effect) => effect,
     workdir: Effect.succeed,
+    selectPresenter: () => Effect.succeed(silentPresenter),
   })
 
 export class Feature extends Ahead.FeatureSpec<Program, string, string, string, Schema.Codec<unknown, string>> {}

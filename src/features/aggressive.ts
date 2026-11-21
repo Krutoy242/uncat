@@ -73,7 +73,7 @@ const scan = (text: string): Effect.Effect<ReadonlyArray<Hit>> =>
 
 export const feature: Feature = defineFeature({
   name: NAME,
-  requires: ['file'],
+  requires: ['file', 'scope'],
   syntaxCodec,
   refine: (self, base) => ({
     fragments: [

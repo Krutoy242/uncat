@@ -8,7 +8,7 @@ import { cli } from 'cleye'
 import { Cause, Effect, Exit } from 'effect'
 import packageJson from '../package.json' with { type: 'json' }
 import { syntaxOf } from './program/grammar.ts'
-import { Request, execute, settingsOf } from './program/run.ts'
+import { Request, execute } from './program/run.ts'
 import { program } from './program/synthesis.ts'
 
 const noColor = process.env['NO_COLOR'] !== undefined
@@ -16,7 +16,7 @@ const paint = (format: Parameters<typeof styleText>[0], text: string): string =>
   noColor ? text : styleText(format, text, { validateStream: false })
 
 const flags = Object.fromEntries(
-  settingsOf(program).map((setting) => [
+  program.settings.map((setting) => [
     setting.key,
     {
       type: setting.cli.type,

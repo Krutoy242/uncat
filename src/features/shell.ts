@@ -12,7 +12,7 @@ import { Context, Effect, Layer, Schema, SchemaGetter } from 'effect'
 import spawn, { SubprocessError } from 'nano-spawn'
 import { Ambient } from '../kernel/index.ts'
 import { Body, Fault, Source, Spawned, flag, value, verbatim } from '../program/model.ts'
-import { Feature, defineFeature, owns, whole } from '../program/program.ts'
+import { Feature, defineFeature, owns, requirePort, whole } from '../program/program.ts'
 
 const NAME = 'shell'
 
@@ -259,9 +259,9 @@ export const feature: Feature = defineFeature({
     spawn: (command) =>
       Effect.gen(function* () {
         const frame = yield* Ambient.Current
-        const port = yield* ShellPort
+        const port = yield* requirePort(ShellPort)
         return yield* port.run(command, frame.root, yield* timeout.read)
-      }).pipe(Effect.provide(ShellPort.layer)),
+      }),
     interpret: (node) => {
       const token = node.payload
       return owns(NAME)(node) && Schema.is(ShellToken)(token)

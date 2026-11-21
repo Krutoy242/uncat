@@ -9,11 +9,19 @@ import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node
 import { Context, Effect, Layer, Schema, SchemaGetter } from 'effect'
 import { Ambient } from '../kernel/index.ts'
 import { Body, Fault, Source, identityOf, quoted } from '../program/model.ts'
-import { Feature, defineFeature, owns, whole } from '../program/program.ts'
+import { Feature, defineFeature, owns, requirePort, whole } from '../program/program.ts'
 
 const NAME = 'file'
 
-const PATH = String.raw`(?:[A-Za-z]:(?=[\\/]))?(?:[\p{L}\p{N}_~+%@-]|\.(?=[\p{L}\p{N}_~+%@./-])|/(?=[\p{L}\p{N}_~+%@.-]))+`
+const CHAR = String.raw`[\p{L}\p{N}_~+%@-]`
+
+const SEG = String.raw`${CHAR}+(?:\.{1,2}(?=[\p{L}\p{N}_~+%@./-])[\p{L}\p{N}_~+%@-]+)*`
+
+const DOTTED = String.raw`${CHAR}*\.+${CHAR}+`
+
+const ANCHORED = String.raw`(?:[A-Za-z]:[\\/]|\.{1,2}/|~?/)`
+
+const PATH = String.raw`(?:${ANCHORED}${SEG}(?:[\\/]${SEG})*|(?:${SEG}[\\/])*${DOTTED})(?![\p{L}\p{N}_~+%@/-])`
 
 class FileToken extends Schema.Class<FileToken>('uncat/file/FileToken')({
   path: Schema.String.check(
@@ -21,7 +29,15 @@ class FileToken extends Schema.Class<FileToken>('uncat/file/FileToken')({
       arbitraryConstraint: {
         patterns: [
           {
-            source: '^\\.?[a-z0-9_-]{1,8}(?:/\\.?[a-z0-9_-]{1,8}){0,2}(?:\\.[a-z]{1,3})?$',
+            source: '^\\.?[a-z0-9_-]{1,8}(?:/\\.?[a-z0-9_-]{1,8}){0,2}\\.[a-z]{1,3}$',
+            flags: '',
+          },
+          {
+            source: '^\\.[a-z0-9_-]{1,8}$',
+            flags: '',
+          },
+          {
+            source: '^\\./[a-z0-9_-]{1,8}(?:/[a-z0-9_-]{1,8})?$',
             flags: '',
           },
         ],
@@ -93,15 +109,15 @@ export const feature: Feature = defineFeature({
     locate: (path) =>
       Effect.gen(function* () {
         const frame = yield* Ambient.Current
-        const port = yield* FilePort
+        const port = yield* requirePort(FilePort)
         const target = expandHome(path)
         const candidate = isAbsolute(target) ? target : resolve(frame.root, target)
         return (yield* port.exists(candidate)) ? yield* port.canonical(candidate) : yield* base.locate(path)
-      }).pipe(Effect.provide(FilePort.layer)),
+      }),
     open: (path) =>
       Effect.gen(function* () {
         const frame = yield* Ambient.Current
-        const port = yield* FilePort
+        const port = yield* requirePort(FilePort)
         const located = yield* self.locate(path)
         if (located === undefined) return yield* failure('not-found', path, `cannot find ${path}`, '')
         const text = yield* port.read(located)
@@ -117,7 +133,7 @@ export const feature: Feature = defineFeature({
           text: text.replace(/\r\n?/g, '\n'),
           extent: whole,
         })
-      }).pipe(Effect.provide(FilePort.layer)),
+      }),
     interpret: (node) =>
       owns(NAME)(node) && Schema.is(FileToken)(node.payload)
         ? Effect.map(self.open(node.payload.path), (source) => [source])

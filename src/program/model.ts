@@ -206,8 +206,10 @@ export class Signal extends Data.Class<{
 
 export class Presenter extends Data.Class<{
   readonly name: string
+  readonly priority: number
   readonly skeleton: boolean
-  readonly auto: (settings?: Readonly<Record<string, unknown>>) => boolean
+  readonly auto: Effect.Effect<boolean>
+  readonly observe: (signal: Signal) => Effect.Effect<void>
   readonly present: (outcome: Outcome) => Effect.Effect<void>
 }> {}
 

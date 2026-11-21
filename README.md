@@ -39,7 +39,7 @@ npm i -g uncat      # zero runtime dependencies, Node.js 26+
 - **Positioning**: a standalone token on a line expands as an in-place block; a token inside a line is hoisted above, leaving `` `file.txt` `` or `` `ls -la` `` in the text (`Raw` tokens always interpolate directly into the line). Inside an expanded file, nested blocks are placed right after their parent so the parent stays faithful to its source.
 - **Code Ignoring**: Markdown code blocks (`` ` ``, `~~~`) are skipped with nesting awareness.
 - **Recursion**: enabled for prose/markup files; source code files (e.g. `.ts`) and shell command output are expanded without recursion (+/++ only affect sources that recurse; = overrides them). Depth is bounded (`--depth`) and cycles are cut.
-- **Path Resolution**: priority is given to the current file's directory → `cwd` (or the directory set by `-C` / `--cwd`, which replaces `cwd` for every path and shell token). Paths that begin with a prefix-shaped character (such as `+`) remain reachable through the bracket syntax (`@[+file.txt]`):
+- **Path Resolution**: priority is given to the current file's directory → `cwd` (or the directory set by `-C` / `--cwd`, which replaces `cwd` for every path and shell token). Paths that begin with a prefix-shaped character (such as `+`) remain reachable through the bracket syntax (`@[+file.txt]`), and extensionless paths in the current directory use `@./LICENSE` or `@[LICENSE]` (so npm scope mentions like `@effect/vitest` stay prose):
 
 ```bash
 mkdir -p ~/dir

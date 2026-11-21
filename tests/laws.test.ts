@@ -5,7 +5,7 @@
  * without naming a single feature or writing a single concrete token.
  */
 import { mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { extname, join } from 'node:path'
 import { platform } from 'node:process'
 import { performance } from 'node:perf_hooks'
 import { assert, describe, expect, it } from '@effect/vitest'
@@ -16,7 +16,7 @@ import { Lines, expand, recognize, render, visit } from '../src/program/engine.t
 import { applicable, decode, encode, print, syntaxOf } from '../src/program/grammar.ts'
 import { Fault, Meta, Source, Span, WalkOptions, WalkResult } from '../src/program/model.ts'
 import { base, verdict, whole } from '../src/program/program.ts'
-import { Request, execute, resolveSettings, settingsOf } from '../src/program/run.ts'
+import { Request, execute, resolveSettings } from '../src/program/run.ts'
 import { features, program } from '../src/program/synthesis.ts'
 import { expandText, plant, scratch, within } from './harness.ts'
 
@@ -354,7 +354,7 @@ describe('literal readings', () => {
 })
 
 describe('quota conservation', () => {
-  const numeric = settingsOf(program).filter((setting) => typeof setting.fallback === 'number')
+  const numeric = program.settings.filter((setting) => typeof setting.fallback === 'number')
   const short = Arbitrary.schema(Schema.String.check(Schema.isPattern(/^[a-z \n]{0,10}$/)))
   const long = Arbitrary.schema(Schema.String.check(Schema.isPattern(/^[a-z \n]{240,600}$/)))
   it.effect.prop(
@@ -471,7 +471,7 @@ const reachesDepthTwo = ({ root, text }: { readonly root: string; readonly text:
   }).pipe(within(root))
 
 const isProseSource = (path: string): boolean => {
-  const kind = path.includes('.') ? (path.split('.').pop() ?? '').toLowerCase() : ''
+  const kind = extname(path).slice(1).toLowerCase()
   const src = new Source({ tag: 'file', attrs: [], identity: '', label: path, scope: '', kind, text: '', extent: whole })
   const frame = new Ambient.Frame({ correlationId: 'u', scope: '', root: '', depth: 0, lineage: [], settings: {} })
   const node = new Ahead.Annotated(
@@ -507,6 +507,8 @@ const opensFile = (body: (typeof program.bodies)[number]): boolean => {
 }
 
 const fileBodies = program.bodies.filter(opensFile)
+
+const holdsLine = (output: string, text: string): boolean => output.split('\n').includes(text)
 
 describe('expansion over a scratch project', () => {
   const lines = Arbitrary.array(
@@ -760,7 +762,7 @@ describe('expansion over a scratch project', () => {
     ),
   )
 
-  for (const setting of settingsOf(program).filter((s) => s.kind === 'count')) {
+  for (const setting of program.settings.filter((s) => s.kind === 'count')) {
     it.live(`raising ${setting.key} never hides prose that a lower level showed`, () =>
       scenario(
         ({ root, text, planted }) =>
@@ -803,7 +805,7 @@ describe('expansion over a scratch project', () => {
               extent: whole,
             })
             const quotaKeys = yield* Effect.filter(
-              settingsOf(program).filter((s) => s.kind === 'value' && typeof s.fallback === 'number'),
+              program.settings.filter((s) => s.kind === 'value' && typeof s.fallback === 'number'),
               (s) =>
                 Effect.map(program.payload(probe, BIG_BODY), (p) => p.hidden > 0).pipe(
                   within(root, { [s.key]: limit }),
@@ -869,6 +871,22 @@ describe('expansion over a scratch project', () => {
 
         expect(plainOutcome).not.toContain('child content')
         expect(armedOutcome).toContain('child content')
+
+        const childLine = 'child content'
+        const scopedLine = 'scoped child content'
+        const sub = join(root, 'sub')
+        const deepToken = armedParentToken.replace(parentRel, `sub/${parentRel}`)
+        yield* Effect.promise(() => mkdir(join(sub, parentRel, '..'), { recursive: true }))
+        yield* Effect.promise(() => writeFile(join(sub, parentRel), `parent prose ${childToken} text\n`))
+
+        const outside = yield* expandText(deepToken).pipe(within(root))
+        expect(holdsLine(outside, childLine)).toBe(false)
+
+        yield* Effect.promise(() => mkdir(join(sub, childRel, '..'), { recursive: true }))
+        yield* Effect.promise(() => writeFile(join(sub, childRel), `${scopedLine}\n`))
+        const inside = yield* expandText(deepToken).pipe(within(root))
+        expect(holdsLine(inside, scopedLine)).toBe(true)
+        expect(holdsLine(inside, childLine)).toBe(false)
       }),
     ),
   )
@@ -877,7 +895,7 @@ describe('expansion over a scratch project', () => {
 })
 
 describe('setting codecs', () => {
-  for (const setting of settingsOf(program).filter((s) => s.kind === 'count')) {
+  for (const setting of program.settings.filter((s) => s.kind === 'count')) {
     it(`${setting.key} decodes boolean shorthand, arrays and rejects negatives`, () => {
       const decodeCount = Schema.decodeUnknownSync(setting.codec)
       assert.strictEqual(decodeCount(true), 1)
@@ -933,17 +951,7 @@ describe('working directory override', () => {
         for (const setting of program.settings) {
           if (setting.kind !== 'value') continue
           const resolved = yield* program.workdir(cwd).pipe(
-            Effect.provideService(
-              Ambient.Current,
-              new Ambient.Frame({
-                correlationId: '',
-                scope: '',
-                root: cwd,
-                depth: 0,
-                lineage: [],
-                settings: { [setting.key]: sub },
-              }),
-            ),
+            within(cwd, { [setting.key]: sub }),
           )
           if (resolved === realSub) {
             workdirKey = setting.key
@@ -1029,7 +1037,10 @@ describe('bounded traversal and shell resilience', () => {
         for (const breadthFirst of [true, false]) {
           const walked = yield* program
             .walk('**/*', wide, budget(10, breadthFirst))
-            .pipe(Effect.orElseSucceed(() => new WalkResult({ files: [], directories: [], truncated: true })))
+            .pipe(
+              within(wide),
+              Effect.orElseSucceed(() => new WalkResult({ files: [], directories: [], truncated: true })),
+            )
           assert.isAtMost(walked.files.length, 10, 'limit not respected')
           assert.isTrue(walked.truncated, 'truncation not reported')
         }
@@ -1049,7 +1060,10 @@ describe('bounded traversal and shell resilience', () => {
         const started = performance.now()
         const walked = yield* program
           .walk('**/*', looped, budget(200, true))
-          .pipe(Effect.orElseSucceed(() => new WalkResult({ files: [], directories: [], truncated: true })))
+          .pipe(
+            within(looped),
+            Effect.orElseSucceed(() => new WalkResult({ files: [], directories: [], truncated: true })),
+          )
         const elapsed = performance.now() - started
         assert.isBelow(elapsed, 5_000, 'cycle walk took too long')
         assert.isTrue(unique(walked.files), 'cycle produced repeated entries')

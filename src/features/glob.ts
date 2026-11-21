@@ -13,7 +13,7 @@ import ignore from 'ignore'
 import { glob } from 'tinyglobby'
 import { Ambient } from '../kernel/index.ts'
 import { Body, Fault, quoted, WalkOptions, WalkResult } from '../program/model.ts'
-import { Feature, defineFeature, owns } from '../program/program.ts'
+import { Feature, defineFeature, owns, requirePort } from '../program/program.ts'
 
 const NAME = 'glob'
 
@@ -304,9 +304,9 @@ export const feature: Feature = defineFeature({
     walk: (pattern, cwd, options) =>
       Effect.gen(function* () {
         const frame = yield* Ambient.Current
-        const port = yield* GlobPort
+        const port = yield* requirePort(GlobPort)
         return yield* port.walk(pattern, cwd, frame.root, options)
-      }).pipe(Effect.provide(GlobPort.layer)),
+      }),
     interpret: (node) => {
       const token = node.payload
       return owns(NAME)(node) && Schema.is(GlobToken)(token)

@@ -228,8 +228,10 @@ export const feature: Feature = defineFeature({
     presenters: [
       new Presenter({
         name: NAME,
+        priority: 100,
         skeleton: true,
-        auto: (settings) => typeof settings?.[NAME] === 'number' && settings[NAME] > 0,
+        auto: Effect.flatMap(ghost.read, (level) => Effect.succeed(level > 0)),
+        observe: () => Effect.void,
         present: presentGhost,
       }),
       ...base.presenters,

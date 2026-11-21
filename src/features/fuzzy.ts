@@ -5,10 +5,10 @@
  */
 import { relative, sep } from 'node:path'
 import uFuzzy from '@leeoniya/ufuzzy'
-import { Context, Effect, Layer } from 'effect'
+import { Clock, Context, Deferred, Effect, Exit, Layer } from 'effect'
 import { Ambient } from '../kernel/index.ts'
 import { Fault, WalkOptions } from '../program/model.ts'
-import { Feature, defineFeature } from '../program/program.ts'
+import { Feature, defineFeature, requirePort } from '../program/program.ts'
 
 const SUGGESTIONS = 3
 
@@ -42,7 +42,7 @@ const MAX_ROOTS = 16
 
 const TTL_MS = 10_000
 
-type Entry = { readonly expires: number; readonly pending: Promise<ReadonlyArray<string>> }
+type Entry = { readonly expires: number; readonly deferred: Deferred.Deferred<ReadonlyArray<string>, Fault> }
 
 const haystacks = new Map<string, Entry>()
 
@@ -51,26 +51,33 @@ const haystacks = new Map<string, Entry>()
  * diagnostics share one walk, failures are never cached, and stale roots are
  * evicted after a short lifetime so long-lived processes stay accurate.
  */
-const recallOrWalk = (root: string, walk: () => Promise<ReadonlyArray<string>>): Promise<ReadonlyArray<string>> => {
-  const now = Date.now()
-  const existing = haystacks.get(root)
-  if (existing !== undefined && existing.expires > now) {
+const recallOrWalk = (
+  root: string,
+  walk: Effect.Effect<ReadonlyArray<string>, Fault>,
+): Effect.Effect<ReadonlyArray<string>> =>
+  Effect.gen(function* () {
+    const now = yield* Clock.currentTimeMillis
+    const existing = haystacks.get(root)
+    if (existing !== undefined && existing.expires > now) {
+      haystacks.delete(root)
+      haystacks.set(root, existing)
+      return yield* Deferred.await(existing.deferred).pipe(Effect.catch(() => Effect.succeed([])))
+    }
+    const deferred = yield* Deferred.make<ReadonlyArray<string>, Fault>()
     haystacks.delete(root)
-    haystacks.set(root, existing)
-    return existing.pending
-  }
-  const pending = walk().catch((error: unknown) => {
-    if (haystacks.get(root)?.pending === pending) haystacks.delete(root)
-    throw error
+    if (haystacks.size >= MAX_ROOTS) {
+      const oldest = haystacks.keys().next().value
+      if (oldest !== undefined) haystacks.delete(oldest)
+    }
+    haystacks.set(root, { expires: now + TTL_MS, deferred })
+    const exit = yield* Effect.exit(walk)
+    yield* Deferred.done(deferred, exit)
+    if (Exit.isFailure(exit)) {
+      if (haystacks.get(root)?.deferred === deferred) haystacks.delete(root)
+      return []
+    }
+    return exit.value
   })
-  haystacks.delete(root)
-  if (haystacks.size >= MAX_ROOTS) {
-    const oldest = haystacks.keys().next().value
-    if (oldest !== undefined) haystacks.delete(oldest)
-  }
-  haystacks.set(root, { expires: now + TTL_MS, pending })
-  return pending
-}
 
 export const feature: Feature = defineFeature({
   name: 'fuzzy',
@@ -82,21 +89,20 @@ export const feature: Feature = defineFeature({
         ? base.diagnose(fault)
         : Effect.gen(function* () {
             const frame = yield* Ambient.Current
-            const port = yield* FuzzyPort
-            const haystack = yield* Effect.promise(() =>
-              recallOrWalk(frame.root, async () => {
-                const walked = await Effect.runPromise(
-                  self.walk('**/*', frame.root, new WalkOptions({
-                    limit: 5_000,
-                    maxDirs: 1_000,
-                    maxEntries: 12_000,
-                    timeoutMs: 300,
-                    breadthFirst: true,
-                    respect: true,
-                  })),
-                )
-                return walked.files.slice(0, 5_000).map((file) => relative(frame.root, file).split(sep).join('/'))
-              }).catch(() => [] as ReadonlyArray<string>),
+            const port = yield* requirePort(FuzzyPort)
+            const haystack = yield* recallOrWalk(
+              frame.root,
+              Effect.map(
+                self.walk('**/*', frame.root, new WalkOptions({
+                  limit: 5_000,
+                  maxDirs: 1_000,
+                  maxEntries: 12_000,
+                  timeoutMs: 300,
+                  breadthFirst: true,
+                  respect: true,
+                })),
+                (walked) => walked.files.slice(0, 5_000).map((file) => relative(frame.root, file).split(sep).join('/')),
+              ),
             )
             const needle = fault.subject.replace(/^\.\//, '')
             const folder = needle.includes('/') ? needle.slice(0, needle.lastIndexOf('/') + 1) : ''
@@ -114,6 +120,6 @@ export const feature: Feature = defineFeature({
             return yield* base.diagnose(
               new Fault({ code: fault.code, message: fault.message, subject: fault.subject, hint }),
             )
-          }).pipe(Effect.provide(FuzzyPort.layer)),
+          }),
   }),
 })

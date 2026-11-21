@@ -13,7 +13,7 @@ const NAME = 'directory'
 
 const BODY = String.raw`(?:[A-Za-z]:(?=[\\/]))?(?:[\p{L}\p{N}_~+%@-]|\.(?=$|[\p{L}\p{N}_~+%@./-])|/(?=[\p{L}\p{N}_~+%@.-]))+`
 
-const PATTERN = String.raw`(?:${BODY}|[A-Za-z]:)?/`
+const PATTERN = String.raw`(?:${BODY}|[A-Za-z]:)?/(?![\p{L}\p{N}_~+%@/-])`
 
 const LIMIT = 2_000
 

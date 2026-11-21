@@ -9,7 +9,7 @@ import { LinkifyIt } from 'linkify-it'
 import * as mr from 'multi-integer-range'
 import { lineFragment } from '../program/grammar.ts'
 import { Hit, Scanner, Span } from '../program/model.ts'
-import { Feature, defineFeature, owns } from '../program/program.ts'
+import { Feature, defineFeature, owns, requirePort } from '../program/program.ts'
 
 const NAME = 'uri'
 
@@ -63,7 +63,7 @@ class LinkPort extends Context.Service<LinkPort>()('uncat/uri/LinkPort', {
 }
 
 const scan = (text: string): Effect.Effect<ReadonlyArray<Hit>> =>
-  Effect.map(LinkPort, (port) =>
+  Effect.map(requirePort(LinkPort), (port) =>
     port
       .match(text)
       .filter((match) => match.schema === 'file:')
@@ -79,7 +79,7 @@ const scan = (text: string): Effect.Effect<ReadonlyArray<Hit>> =>
             ]
           : []
       }),
-  ).pipe(Effect.provide(LinkPort.layer))
+  )
 
 export const feature: Feature = defineFeature({
   name: NAME,

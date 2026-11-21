@@ -22,7 +22,7 @@ import {
   Source,
   Span,
 } from './model.ts'
-import { Program, verdict, whole } from './program.ts'
+import { Program, Tentative, verdict, whole } from './program.ts'
 
 export { Branch, Expanded, Expansion }
 
@@ -251,6 +251,7 @@ const expandNode = Effect.fnUntraced(function* (
     return new Branch({ id: branchId, source: scoped, children })
   })
   const outcome = yield* program.interpret(node).pipe(
+    tentative ? Effect.provideService(Tentative, true) : (effect) => effect,
     Effect.flatMap((sources) => Effect.forEach(sources, settleBranch, { concurrency: 'unbounded' })),
     Effect.map((branches) => ({ branches, fault: undefined })),
     Effect.catchCause((cause) => Effect.succeed({ branches: [], fault: asFault(cause) })),

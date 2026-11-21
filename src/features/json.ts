@@ -13,8 +13,10 @@ export const feature: Feature = defineFeature({
       ...base.presenters,
       new Presenter({
         name: 'json',
+        priority: 10,
         skeleton: true,
-        auto: () => false,
+        auto: Effect.succeed(false),
+        observe: () => Effect.void,
         present: (outcome) =>
           Effect.sync(() => {
             const document = outcome.toStdout ? { ...outcome.report, content: outcome.text } : outcome.report
