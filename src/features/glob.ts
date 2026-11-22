@@ -27,7 +27,12 @@ const LIMIT = 5_000
 
 const DRIVE = /^[A-Za-z]:[\\/]/
 
-const pruned = (name: string): boolean => name === '.git' || name === 'node_modules'
+const HARD: ReadonlySet<string> = new Set(['.git', 'node_modules'])
+
+const ignoredBy = (pattern: string): ReadonlySet<string> => {
+  const segments = pattern.split(/[\\/]/)
+  return new Set([...HARD].filter((name) => !segments.includes(name)))
+}
 
 const isInside = (root: string, candidate: string): boolean => {
   const rel = relative(root, candidate)
@@ -49,12 +54,13 @@ class Rules {
     const pending = this.seen.get(directory)
     if (pending !== undefined) return pending
     const started = readFile(join(directory, '.gitignore'), 'utf8')
-      .then((text) => ignore().add(text))
+      .then((text) => {
+        const matcher = ignore().add(text)
+        this.matchers.push([directory, matcher])
+        return matcher
+      })
       .catch(() => null)
     this.seen.set(directory, started)
-    void started.then((matcher) => {
-      if (matcher !== null) this.matchers.push([directory, matcher])
-    })
     return started
   }
 
@@ -124,7 +130,7 @@ const breadth = async (options: WalkOptions, cwd: string, root: string, respect:
           break
         }
         if (entry.isSymbolicLink()) continue
-        if (respect && pruned(entry.name)) continue
+        if (HARD.has(entry.name)) continue
         if (respect && !rules.keeps(dir, entry.name, entry.isDirectory())) continue
         if (entry.isDirectory()) {
           directories.push(join(dir, entry.name))
@@ -162,6 +168,7 @@ const passthrough = (args: ReadonlyArray<unknown>): unknown => {
  */
 const patterned = async (options: WalkOptions, pattern: string, cwd: string, root: string): Promise<WalkResult> => {
   const rules = await Rules.create(root, cwd, options.respect)
+  const ignored = ignoredBy(pattern)
   const controller = new AbortController()
   const budget: Budget = { deadline: performance.now() + options.timeoutMs, visited: 0, entries: 0, truncated: false }
   const budgeted: typeof readdir = new Proxy(readdir, {
@@ -190,7 +197,7 @@ const patterned = async (options: WalkOptions, pattern: string, cwd: string, roo
           deliver(null, [])
           return
         }
-        await rules.adopt(dir, entries)
+        if (options.respect) await rules.adopt(dir, entries)
         const kept: Array<Dirent> = []
         for (const entry of entries) {
           budget.entries += 1
@@ -200,10 +207,8 @@ const patterned = async (options: WalkOptions, pattern: string, cwd: string, roo
             break
           }
           if (entry.isSymbolicLink()) continue
-          if (options.respect) {
-            if (pruned(entry.name)) continue
-            if (!rules.keeps(dir, entry.name, entry.isDirectory())) continue
-          }
+          if (ignored.has(entry.name)) continue
+          if (options.respect && !rules.keeps(dir, entry.name, entry.isDirectory())) continue
           kept.push(entry)
         }
         deliver(null, budget.truncated ? [] : kept)
@@ -219,7 +224,7 @@ const patterned = async (options: WalkOptions, pattern: string, cwd: string, roo
       dot: true,
       expandDirectories: false,
       followSymbolicLinks: false,
-      ignore: options.respect ? ['**/.git/**', '**/node_modules/**'] : [],
+      ignore: [...ignored].map((name) => `**/${name}/**`),
       signal: controller.signal,
       fs: { readdir: budgeted },
     })
@@ -271,7 +276,7 @@ const anchored = (pattern: string): boolean => pattern.startsWith('./')
 
 const splitAbsolute = (pattern: string): readonly [string, string] | undefined => {
   if (DRIVE.test(pattern)) {
-    const tail = pattern.slice(3).replace(/^\/+/, '').replaceAll('\\', '/')
+    const tail = pattern.slice(3).replaceAll('\\', '/').replace(/^\/+/, '')
     return [`${pattern.slice(0, 2)}/`, tail === '' ? '**/*' : tail]
   }
   if (isAbsolute(pattern)) {
@@ -315,9 +320,9 @@ export const feature: Feature = defineFeature({
             const { pattern } = token
             const options = new WalkOptions({
               limit: LIMIT + 1,
-              maxDirs: 2_000,
-              maxEntries: 25_000,
-              timeoutMs: 1_500,
+              maxDirs: 5_000,
+              maxEntries: 50_000,
+              timeoutMs: 5_000,
               breadthFirst: false,
               respect: !anchored(pattern),
             })
@@ -333,9 +338,15 @@ export const feature: Feature = defineFeature({
             if (result.truncated || result.files.length > LIMIT) {
               return yield* new Fault({
                 code: 'too-many',
-                message: `${pattern} exceeded the traversal budget`,
+                message:
+                  result.files.length > LIMIT
+                    ? `${pattern} matched more than ${LIMIT} files`
+                    : `${pattern} exceeded the traversal budget`,
                 subject: pattern,
-                hint: `narrow it below ${LIMIT} files`,
+                hint:
+                  result.files.length > LIMIT
+                    ? `narrow it below ${LIMIT} files`
+                    : 'narrow the pattern or the directory it walks',
               })
             }
             if (result.files.length === 0) {

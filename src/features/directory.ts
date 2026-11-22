@@ -13,7 +13,7 @@ const NAME = 'directory'
 
 const BODY = String.raw`(?:[A-Za-z]:(?=[\\/]))?(?:[\p{L}\p{N}_~+%@-]|\.(?=$|[\p{L}\p{N}_~+%@./-])|/(?=[\p{L}\p{N}_~+%@.-]))+`
 
-const PATTERN = String.raw`(?:${BODY}|[A-Za-z]:)?/(?![\p{L}\p{N}_~+%@/-])`
+const PATTERN = String.raw`(?:${BODY}|[A-Za-z]:)?/(?![\p{L}\p{N}_~+%@/-]|\.(?=[\p{L}\p{N}_~+%@./-]))`
 
 const LIMIT = 2_000
 
@@ -128,7 +128,7 @@ export const feature: Feature = defineFeature({
             if (deep.truncated && (deep.files.length > 0 || deep.directories.length > 0)) {
               for (const dir of deep.directories) {
                 const rel = relative(located, dir).split(sep)
-                if (rel[0] !== undefined && !rel[0].startsWith('..')) tree.addFolder([rel[0]])
+                if (rel[0] !== undefined && rel[0] !== '' && !rel[0].startsWith('..')) tree.addFolder([rel[0]])
               }
               const roots = deep.files
                 .map((file) => relative(located, file).split(sep))
@@ -139,7 +139,7 @@ export const feature: Feature = defineFeature({
               const shallow = yield* self.walk('**/*', located, options(1, 250))
               for (const dir of shallow.directories) {
                 const rel = relative(located, dir).split(sep)
-                if (rel[0] !== undefined && !rel[0].startsWith('..')) tree.addFolder([rel[0]])
+                if (rel[0] !== undefined && rel[0] !== '' && !rel[0].startsWith('..')) tree.addFolder([rel[0]])
               }
               for (const file of shallow.files) tree.add(relative(located, file).split(sep))
               footer = '… directory too large for a recursive tree (top level shown)'

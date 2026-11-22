@@ -15,13 +15,15 @@ const NAME = 'file'
 
 const CHAR = String.raw`[\p{L}\p{N}_~+%@-]`
 
-const SEG = String.raw`${CHAR}+(?:\.{1,2}(?=[\p{L}\p{N}_~+%@./-])[\p{L}\p{N}_~+%@-]+)*`
+const LEAF = String.raw`\.?${CHAR}+(?:\.${CHAR}+)*`
 
-const DOTTED = String.raw`${CHAR}*\.+${CHAR}+`
+const SEG = String.raw`(?:\.{1,2}|${LEAF})`
 
-const ANCHORED = String.raw`(?:[A-Za-z]:[\\/]|\.{1,2}/|~?/)`
+const DOTTED = String.raw`(?:\.${CHAR}+(?:\.${CHAR}+)*|${CHAR}+(?:\.${CHAR}+)+)`
 
-const PATH = String.raw`(?:${ANCHORED}${SEG}(?:[\\/]${SEG})*|(?:${SEG}[\\/])*${DOTTED})(?![\p{L}\p{N}_~+%@/-])`
+const ANCHORED = String.raw`(?:[A-Za-z]:[\\/]|\.{1,2}[\\/]|~[\\/]|/)`
+
+const PATH = String.raw`(?:${ANCHORED}(?:${SEG}[\\/])*${LEAF}|(?:${SEG}[\\/])*${DOTTED}(?:(?:[\\/]${SEG})*[\\/]${LEAF})?)(?![\p{L}\p{N}_~+%@\\/-]|\.${CHAR})`
 
 class FileToken extends Schema.Class<FileToken>('uncat/file/FileToken')({
   path: Schema.String.check(
@@ -29,15 +31,39 @@ class FileToken extends Schema.Class<FileToken>('uncat/file/FileToken')({
       arbitraryConstraint: {
         patterns: [
           {
-            source: '^\\.?[a-z0-9_-]{1,8}(?:/\\.?[a-z0-9_-]{1,8}){0,2}\\.[a-z]{1,3}$',
+            source: '^\\.?[a-z0-9_-]{1,8}(?:/\\.?[a-z0-9_-]{1,8}){0,2}(?:\\.[a-z0-9]{1,4}){1,3}$',
             flags: '',
           },
           {
-            source: '^\\.[a-z0-9_-]{1,8}$',
+            source: '^[a-z0-9_-]{1,8}(?:\\.[a-z0-9]{1,4}){2,3}$',
             flags: '',
           },
           {
-            source: '^\\./[a-z0-9_-]{1,8}(?:/[a-z0-9_-]{1,8})?$',
+            source: '^\\.[a-z0-9_-]{1,8}(?:/\\.[a-z0-9_-]{1,8}){0,2}$',
+            flags: '',
+          },
+          {
+            source: '^\\.[a-z0-9_-]{1,8}(?:/[a-z0-9_-]{1,8}){0,2}(?:\\.[a-z0-9]{1,4})?$',
+            flags: '',
+          },
+          {
+            source: '^\\./[a-z0-9_-]{1,8}(?:/[a-z0-9_-]{1,8}){0,2}$',
+            flags: '',
+          },
+          {
+            source: '^\\./\\.?[a-z0-9_-]{1,8}(?:/[a-z0-9_-]{1,8}){0,2}(?:\\.[a-z0-9]{1,4})?$',
+            flags: '',
+          },
+          {
+            source: '^\\.\\./[a-z0-9_-]{1,8}(?:\\.[a-z0-9]{1,4}){1,2}$',
+            flags: '',
+          },
+          {
+            source: '^\\.\\./\\.\\./[a-z0-9_-]{1,8}(?:\\.[a-z0-9]{1,4}){1,2}$',
+            flags: '',
+          },
+          {
+            source: '^[a-z0-9_-]{1,8}/\\.\\./[a-z0-9_-]{1,8}\\.[a-z0-9]{1,4}$',
             flags: '',
           },
         ],
@@ -80,7 +106,7 @@ class FilePort extends Context.Service<FilePort>()('uncat/file/FilePort', {
 }
 
 const expandHome = (path: string): string =>
-  path === '~' || path.startsWith('~/') ? join(homedir(), path.slice(1)) : path
+  path === '~' || path.startsWith('~/') || path.startsWith('~\\') ? join(homedir(), path.slice(1)) : path
 
 const display = (root: string, path: string): string => {
   const shown = relative(root, path)

@@ -1,7 +1,8 @@
 /*
  * Shared harness for the law suites that runs effects inside an ambient frame
  * rooted at a scratch directory with every setting at its declared default,
- * so each law can override only the settings it is actually about.
+ * optionally scoped to a nested working directory, so each law can override
+ * only the settings it is actually about.
  */
 import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -19,14 +20,14 @@ export const defaults: Readonly<Record<string, unknown>> = Object.fromEntries(
 )
 
 export const within =
-  (root: string, settings: Readonly<Record<string, unknown>> = {}) =>
+  (root: string, settings: Readonly<Record<string, unknown>> = {}, scope: string = root) =>
   <A, E>(effect: Effect.Effect<A, E>): Effect.Effect<A, E> =>
     effect.pipe(
       Effect.provideService(
         Ambient.Current,
         new Ambient.Frame({
           correlationId: 't',
-          scope: root,
+          scope,
           root,
           depth: 0,
           lineage: [],

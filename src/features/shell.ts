@@ -107,10 +107,13 @@ const resolvePwsh = async (): Promise<string | undefined> => {
   const pwsh = await onPath(platform === 'win32' ? 'pwsh.exe' : 'pwsh')
   if (pwsh !== undefined) return pwsh
   if (platform !== 'win32') return firstOf(['/usr/bin/pwsh', '/usr/local/bin/pwsh'])
+  const homes = [envDir(process.env['ProgramFiles']), envDir(process.env['ProgramFiles(x86)'])].filter(
+    (entry): entry is string => entry !== undefined,
+  )
+  const local = envDir(process.env['LocalAppData'])
   return firstOf([
-    join(envDir(process.env['ProgramFiles']) ?? '', 'PowerShell', '7', 'pwsh.exe'),
-    join(envDir(process.env['ProgramFiles(x86)']) ?? '', 'PowerShell', '7', 'pwsh.exe'),
-    join(envDir(process.env['LocalAppData']) ?? '', 'Microsoft', 'powershell', 'pwsh.exe'),
+    ...homes.map((home) => join(home, 'PowerShell', '7', 'pwsh.exe')),
+    ...(local === undefined ? [] : [join(local, 'Microsoft', 'powershell', 'pwsh.exe')]),
   ])
 }
 

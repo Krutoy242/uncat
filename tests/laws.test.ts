@@ -5,7 +5,7 @@
  * without naming a single feature or writing a single concrete token.
  */
 import { mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises'
-import { extname, join } from 'node:path'
+import { extname, join, relative } from 'node:path'
 import { platform } from 'node:process'
 import { performance } from 'node:perf_hooks'
 import { assert, describe, expect, it } from '@effect/vitest'
@@ -158,7 +158,7 @@ describe('codec isomorphism', () => {
         const result = yield* Arbitrary.checkEffect(
           Arbitrary.schema(codec),
           (ast) => Effect.sync(() => json(decodeAll(encode(codec, ast))) === json(ast)),
-          { runs: 5, seed: 42 },
+          { runs: 30, seed: 42 },
         )
         expect(Arbitrary.formatCheckFailure(result)).toBeUndefined()
       }),
@@ -185,7 +185,7 @@ describe('grammar product recognition', () => {
                 sorted(node.meta.marks) === sorted(marks)
               )
             }).pipe(within(cwd)),
-          { runs: 5, seed: 7 },
+          { runs: 30, seed: 7 },
         )
         expect(Arbitrary.formatCheckFailure(result)).toBeUndefined()
       }),
@@ -208,7 +208,7 @@ describe('grammar product recognition', () => {
                 json(nodes[0].payload) === json(ast),
             ).pipe(armed(scanner), within(cwd))
           },
-          { runs: 5, seed: 11 },
+          { runs: 30, seed: 11 },
         )
         expect(Arbitrary.formatCheckFailure(result)).toBeUndefined()
       }),
@@ -309,7 +309,7 @@ describe('grammar product recognition', () => {
               const min = mr.min(ext)
               return ext.length === 0 || (min !== undefined && min >= 1)
             }).pipe(within(cwd)),
-          { runs: 5, seed: 19 },
+          { runs: 30, seed: 19 },
         )
         expect(Arbitrary.formatCheckFailure(result)).toBeUndefined()
       }),
@@ -345,7 +345,7 @@ describe('literal readings', () => {
                 literal.collapse && literal.text === '' ? `${left} ${right}` : `${left} ${literal.text} ${right}`
               return (yield* expandText(text)) === expected
             }).pipe(within(cwd)),
-          { runs: 5, seed: 13 },
+          { runs: 30, seed: 13 },
         )
         expect(Arbitrary.formatCheckFailure(result)).toBeUndefined()
       }),
@@ -397,10 +397,13 @@ const yieldBody = (index: number): (typeof program.bodies)[number] => {
   return body
 }
 
-const PATH_LIKE = /^\.?[a-z0-9_ -]+(?:\/\.?[a-z0-9_ -]+)*(?:\.[a-z]{1,3})?$/
+const PATH_LIKE = /^(?:\.\/)?\.?[a-z0-9_ -]+(?:\.[a-z0-9]{1,4})*(?:[/]\.?[a-z0-9_ -]+(?:\.[a-z0-9]{1,4})*)*$/
 
 const materialize = (raw: string): ReadonlyArray<string> => {
-  const clean = (raw.split('#')[0] ?? '').replace(/\*\*\//g, '.d/').replace(/\*/g, 'leaf')
+  const clean = (raw.split('#')[0] ?? '')
+    .replace(/\*\*\//g, '.d/')
+    .replace(/\*/g, 'leaf')
+    .replace(/^\.\//, '')
   const folder = clean.endsWith('/')
   const bare = folder ? clean.slice(0, -1) : clean
   if (bare.startsWith('-') || !PATH_LIKE.test(bare)) return []
@@ -508,7 +511,99 @@ const opensFile = (body: (typeof program.bodies)[number]): boolean => {
 
 const fileBodies = program.bodies.filter(opensFile)
 
+const directFileBody = fileBodies.find((body) => body.feature === fileFeature)
+
+const fileToken = (path: string): string =>
+  directFileBody === undefined ? '' : print(directFileBody, path, program.fragments, {})
+
+const globBody = program.bodies.find(
+  (body) => features.find((feature) => feature.name === body.feature)?.refine(base(), base()).walk !== undefined,
+)
+
+const directoryBody = program.bodies.find(
+  (candidate) =>
+    candidate.samples.length > 0 && candidate.samples.every((sample) => encode(candidate.codec, sample).endsWith('/')),
+)
+
 const holdsLine = (output: string, text: string): boolean => output.split('\n').includes(text)
+
+describe('file path grammar', () => {
+  it.effect('multi-dot names, dot directories, anchored and parent paths are bodies', () =>
+    Effect.gen(function* () {
+      assert.isDefined(directFileBody, 'no direct file body found')
+      for (const path of [
+        'a.config.ts',
+        'archive.tar.gz',
+        '.env.local',
+        '.dir/file.ts',
+        './.dir/file.ext',
+        '../../file.ext',
+        'foo/../bar.ts',
+      ]) {
+        const text = fileToken(path)
+        const nodes = yield* recognize(program, text, whole).pipe(within(cwd))
+        assert.isTrue(
+          nodes.some((node) => node.meta.feature === fileFeature && node.meta.text === text),
+          path,
+        )
+      }
+    }),
+  )
+
+  it.effect('a trailing sentence period stays outside the body', () =>
+    Effect.gen(function* () {
+      assert.isDefined(directFileBody, 'no direct file body found')
+      for (const path of ['file.txt', 'tsdown.config.ts']) {
+        const text = fileToken(path)
+        const nodes = yield* recognize(program, `${text}.`, whole).pipe(within(cwd))
+        const node = nodes.find((candidate) => candidate.meta.feature === fileFeature)
+        assert.isDefined(node, path)
+        if (node === undefined) continue
+        assert.strictEqual(node.meta.text, text, path)
+        assert.strictEqual(node.meta.span.end, text.length, path)
+      }
+    }),
+  )
+
+  it.effect('a directory token keeps a trailing sentence period in prose', () =>
+    Effect.gen(function* () {
+      assert.isDefined(directoryBody, 'no directory body found')
+      if (directoryBody === undefined) return
+      const directoryFeature = directoryBody.feature
+      for (const path of ['../', './', '.dir/']) {
+        const token = print(directoryBody, path, program.fragments, {})
+        const text = `${token}.`
+        const nodes = yield* recognize(program, text, whole).pipe(within(cwd))
+        const found = nodes.find((node) => node.meta.feature === directoryFeature)
+        assert.isDefined(found, text)
+        if (found === undefined) continue
+        assert.strictEqual(found.meta.text, token, path)
+        assert.strictEqual(found.meta.span.end, token.length, path)
+        assert.isFalse(nodes.some((node) => node.meta.feature === fileFeature), text)
+      }
+    }),
+  )
+
+  it.effect('a parent path that ends in a dot segment is not a file body', () =>
+    Effect.gen(function* () {
+      assert.isDefined(directFileBody, 'no direct file body found')
+      for (const path of ['./..', '../..']) {
+        const text = fileToken(path)
+        const nodes = yield* recognize(program, text, whole).pipe(within(cwd))
+        assert.isFalse(nodes.some((node) => node.meta.feature === fileFeature), text)
+      }
+    }),
+  )
+
+  it.effect('an extensionless scope-style mention is not a file body', () =>
+    Effect.gen(function* () {
+      assert.isDefined(directFileBody, 'no direct file body found')
+      const text = fileToken('scope/pkg')
+      const nodes = yield* recognize(program, text, whole).pipe(within(cwd))
+      assert.isFalse(nodes.some((node) => node.meta.feature === fileFeature), text)
+    }),
+  )
+})
 
 describe('expansion over a scratch project', () => {
   const lines = Arbitrary.array(
@@ -540,7 +635,10 @@ describe('expansion over a scratch project', () => {
       Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: Math.max(0, fileBodies.length - 1) }))),
       (idx) => tokens(fileBodies[idx] ?? yieldBody(0), []),
     ),
-    (s) => pathsIn(s).every(isProseSource),
+    (s) => {
+      const paths = pathsIn(s)
+      return paths.length > 0 && paths.every(isProseSource)
+    },
   )
   const nestedDocuments = Arbitrary.filter(
     Arbitrary.map(
@@ -1046,6 +1144,106 @@ describe('bounded traversal and shell resilience', () => {
         }
       }),
     ),
+  )
+
+  it.live(
+    'anchored walks skip ignore rules yet prune hard directories unless targeted',
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const root = yield* scratch
+          yield* plant(root, {
+            '.gitignore': 'secret/\nignored.txt\n',
+            'secret/package.json': '{}',
+            'src/package.json': '{}',
+            'node_modules/pkg/package.json': '{}',
+            '.git/package.json': '{}',
+          })
+          const options = new WalkOptions({
+            limit: 100,
+            maxDirs: 1_000,
+            maxEntries: 10_000,
+            timeoutMs: 5_000,
+            breadthFirst: false,
+            respect: false,
+          })
+          const show = (files: ReadonlyArray<string>): ReadonlyArray<string> =>
+            files.map((file) => relative(root, file).split(/[\\/]/).join('/')).toSorted()
+          const started = performance.now()
+          const walked = yield* program.walk('./**/package.json', root, options).pipe(within(root))
+          const elapsed = performance.now() - started
+          const names = show(walked.files)
+          assert.include(names, 'secret/package.json', 'gitignored match missing')
+          assert.include(names, 'src/package.json')
+          assert.notInclude(names, 'node_modules/pkg/package.json')
+          assert.notInclude(names, '.git/package.json')
+          assert.isFalse(walked.truncated)
+          assert.isBelow(elapsed, 5_000)
+          const targeted = yield* program.walk('./node_modules/**/package.json', root, options).pipe(within(root))
+          assert.include(show(targeted.files), 'node_modules/pkg/package.json')
+        }),
+      ),
+    20_000,
+  )
+
+  it.live(
+    'an anchored glob expands end to end from the root and from a nested scope',
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const root = yield* scratch
+          assert.isDefined(globBody, 'no glob body found')
+          if (globBody === undefined) return
+          yield* plant(root, {
+            '.gitignore': 'secret/\n',
+            'secret/package.json': 'SECRET_BODY',
+            'src/package.json': 'SRC_BODY',
+            'node_modules/pkg/package.json': 'NODE_BODY',
+            '.git/package.json': 'GIT_BODY',
+            'artifacts/task/prompt.md': 'nested document',
+          })
+          const text = print(globBody, './**/package.json', program.fragments, {})
+          const topLevel = yield* expandText(text).pipe(within(root))
+          assert.include(topLevel, 'SRC_BODY')
+          assert.include(topLevel, 'SECRET_BODY', 'anchored pattern must skip ignore rules')
+          assert.notInclude(topLevel, 'NODE_BODY')
+          assert.notInclude(topLevel, 'GIT_BODY')
+          const nested = yield* expandText(text).pipe(within(root, {}, join(root, 'artifacts', 'task')))
+          assert.include(nested, 'SRC_BODY', 'nested scope must fall back to the root')
+          assert.include(nested, 'SECRET_BODY')
+          assert.notInclude(nested, 'NODE_BODY')
+          assert.notInclude(nested, 'GIT_BODY')
+        }),
+      ),
+    20_000,
+  )
+
+  it.live(
+    'a directory tree truncated on its first wave never shows an empty root entry',
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const root = yield* scratch
+          assert.isDefined(directoryBody, 'no directory body found')
+          const body = directoryBody
+          if (body === undefined) return
+          const sample = body.samples[0]
+          assert.isDefined(sample, 'no directory sample found')
+          if (sample === undefined) return
+          const dir = encode(body.codec, sample).replace(/\/+$/, '')
+          yield* plant(
+            root,
+            Object.fromEntries(Array.from({ length: 2_001 }, (_, i) => [join(dir, `leaf${i}.txt`), 'x'])),
+          )
+          const output = yield* expandText(print(body, `${dir}/`, program.fragments, {})).pipe(within(root))
+          assert.include(output, 'leaf')
+          assert.isFalse(
+            output.split('\n').some((line) => line.trimEnd().endsWith('── /')),
+            'empty root entry leaked into the tree',
+          )
+        }),
+      ),
+    30_000,
   )
 
   it.live('walking a tree with a symlink cycle terminates quickly without repeating entries', () =>
