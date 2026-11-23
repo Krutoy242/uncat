@@ -24,7 +24,7 @@ npm i -g uncat      # zero runtime dependencies, Node.js 26+
 - `@[doc](path.ts)`, `@[doc](file:///path#L1-5)` — Markdown link to a path or file URI
 - `@##comment`, `@##[spaced comment]` — Comment stripped with surrounding whitespace
 - `@:clipboard` — System clipboard content
-- `` !`ls -la` `` — Shell command output
+- `` !`ls -la` ``, ``` !`` echo `date` `` ``` — Shell command output
 - `file:///path/to/file.ts#L1-5` — Bare file URI with optional line anchor
 - `path/file.ts`, `` `path/file.ts` `` — Bare or inline-code path inside a @+ source
 - `@file.txt:5`, `@file.txt:1-5`, `@file.txt:-5` — Single line, line range, tail slice, or #L anchor

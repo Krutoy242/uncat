@@ -11,7 +11,7 @@ import { Lines } from '../program/engine.ts'
 import { Attestation, Chunk, Position, Source, identityOf } from '../program/model.ts'
 import { Feature, defineFeature, whole } from '../program/program.ts'
 
-const OPEN = /^<([a-z][\w-]*)((?:[ \t]+[\w-]+="[^"]*")*)[ \t]*(\/?)>[ \t]*$/gm
+const OPEN = /^<([a-z][\w-]*)((?:[ \t]+[\w-]+="[^"]*")+)[ \t]*(\/?)>(?:[ \t]*(?=\r?$))?/gm
 
 const ATTRIBUTE = /([\w-]+)="([^"]*)"/g
 
@@ -36,27 +36,80 @@ class Block {
   }
 }
 
+const insideBackticks = (line: string): boolean => {
+  let open = 0
+  for (const [run] of line.matchAll(/`+/g)) {
+    if (open === 0) open = run.length
+    else if (run.length === open) open = 0
+  }
+  return open !== 0
+}
+
+const findClose = (text: string, tag: string, from: number): number | undefined => {
+  const token = new RegExp(
+    `^<(${tag})(?:[ \\t]+[\\w-]+="[^"]*")+(?:[ \\t]*(\\/)?)?>|<\\/${tag}>`,
+    'gm',
+  )
+  token.lastIndex = from
+  let depth = 1
+  let indentedFallback: number | undefined
+  let eolFallback: number | undefined
+  let inlineFallback: number | undefined
+  for (let match = token.exec(text); match !== null; match = token.exec(text)) {
+    const raw = match[0]
+    const pos = match.index
+    if (raw.startsWith('</')) {
+      const end = pos + raw.length
+      if (depth > 1) {
+        depth -= 1
+        continue
+      }
+      const lineStart = pos === 0 ? 0 : text.lastIndexOf('\n', pos - 1) + 1
+      const before = text.slice(lineStart, pos)
+      let i = end
+      while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i++
+      const atEol = i === text.length || text[i] === '\n' || text[i] === '\r'
+      if (atEol && before === '') return end
+      if (atEol && /^[ \t]*$/.test(before)) {
+        if (indentedFallback === undefined) indentedFallback = end
+        continue
+      }
+      if (atEol) {
+        if (eolFallback === undefined) eolFallback = end
+        continue
+      }
+      const scanFrom = Math.max(lineStart, from)
+      if (!insideBackticks(text.slice(scanFrom, pos)) && inlineFallback === undefined) inlineFallback = end
+      continue
+    }
+    if (match[2] !== '/') {
+      depth += 1
+    }
+  }
+  return indentedFallback ?? eolFallback ?? inlineFallback
+}
+
 const blocks = (text: string): ReadonlyArray<Block> => {
   const found: Array<Block> = []
   let cursor = 0
   for (const match of text.matchAll(OPEN)) {
     if (match.index < cursor) continue
     const [matched, tag = '', rawAttrs = '', closing = ''] = match
-    if (rawAttrs === '') continue
+    const afterOpen = match.index + matched.length
+    const atLineEnd = afterOpen === text.length || text[afterOpen] === '\n' || text[afterOpen] === '\r'
     const attrs = new Map(
       [...rawAttrs.matchAll(ATTRIBUTE)].map(([, key = '', value = '']) => [key, unescape(value)] as const),
     )
     if (closing === '/') {
-      found.push(new Block(tag, attrs, match.index, match.index + matched.length, false))
-      cursor = match.index + matched.length
+      if (!atLineEnd) continue
+      found.push(new Block(tag, attrs, match.index, afterOpen, false))
+      cursor = afterOpen
       continue
     }
-    const terminator = new RegExp(`^</${tag}>[ \\t]*$`, 'gm')
-    terminator.lastIndex = match.index + matched.length
-    const close = terminator.exec(text)
-    if (close === null) continue
-    found.push(new Block(tag, attrs, match.index, close.index + close[0].length, true))
-    cursor = close.index + close[0].length
+    const end = findClose(text, tag, afterOpen)
+    if (end === undefined) continue
+    found.push(new Block(tag, attrs, match.index, end, true))
+    cursor = end
   }
   return found
 }

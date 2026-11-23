@@ -11,27 +11,74 @@ import { platform } from 'node:process'
 import { Context, Effect, Layer, Schema, SchemaGetter } from 'effect'
 import spawn, { SubprocessError } from 'nano-spawn'
 import { Ambient } from '../kernel/index.ts'
+import { maxBacktickRun } from '../program/grammar.ts'
 import { Body, Fault, Source, Spawned, flag, value, verbatim } from '../program/model.ts'
 import { Feature, defineFeature, owns, requirePort, whole } from '../program/program.ts'
 
 const NAME = 'shell'
 
-const PATTERN = '`[^`\\n]+`'
+const PATTERN =
+  String.raw`(?<ticks>` +
+  '`' +
+  String.raw`+)(?!` +
+  '`' +
+  String.raw`)(?:[^` +
+  '`' +
+  String.raw`\r\n]|(?<!` +
+  '`' +
+  String.raw`)(?!\k<ticks>(?!` +
+  '`' +
+  String.raw`))` +
+  '`' +
+  String.raw`+(?!` +
+  '`' +
+  String.raw`))+(?<!` +
+  '`' +
+  String.raw`)\k<ticks>(?!` +
+  '`' +
+  String.raw`)`
 
 const MARK = '\u001e'
 
+const needsPadding = (command: string): boolean =>
+  command.startsWith('`') ||
+  command.endsWith('`') ||
+  (command.length >= 2 && command.startsWith(' ') && command.endsWith(' ') && /[^ ]/.test(command))
+
+const unwrapCommand = (text: string): string => {
+  const fence = /^`+/.exec(text)?.[0].length ?? 1
+  const inner = text.slice(fence, text.length - fence)
+  return inner.length >= 2 && inner.startsWith(' ') && inner.endsWith(' ') && /[^ ]/.test(inner)
+    ? inner.slice(1, -1)
+    : inner
+}
+
+const wrapCommand = (command: string): string => {
+  const fence = '`'.repeat(maxBacktickRun(command) + 1)
+  const body = needsPadding(command) ? ` ${command} ` : command
+  return `${fence}${body}${fence}`
+}
+
 class ShellToken extends Schema.Class<ShellToken>('uncat/shell/ShellToken')({
   command: Schema.String.check(
-    Schema.isPattern(/^[^`\n]+$/, {
-      arbitraryConstraint: { patterns: [{ source: '^[a-z][a-z0-9 _.-]{0,15}$', flags: '' }] },
+    Schema.isPattern(/^[^\r\n]+$/, {
+      arbitraryConstraint: {
+        patterns: [
+          {
+            source:
+              '^(?:[a-z][a-z0-9 _.-]{0,15}|[a-z]{1,6} `[a-z0-9 _.-]{1,8}`|`[a-z]{1,6}` [a-z]{1,6}|[a-z]{1,6} ``[a-z]{1,6}``)$',
+            flags: '',
+          },
+        ],
+      },
     }),
   ),
 }) {}
 
 const syntaxCodec = Schema.String.check(Schema.isPattern(new RegExp(`^${PATTERN}$`))).pipe(
   Schema.decodeTo(ShellToken, {
-    decode: SchemaGetter.transform((text: string) => ({ command: text.slice(1, -1) })),
-    encode: SchemaGetter.transform((token: { readonly command: string }) => `\`${token.command}\``),
+    decode: SchemaGetter.transform((text: string) => ({ command: unwrapCommand(text) })),
+    encode: SchemaGetter.transform((token: { readonly command: string }) => wrapCommand(token.command)),
   }),
 )
 
@@ -256,7 +303,7 @@ export const feature: Feature = defineFeature({
         label: verbatim,
         codec: syntaxCodec,
         description: 'Shell command output',
-        samples: [new ShellToken({ command: 'ls -la' })],
+        samples: [new ShellToken({ command: 'ls -la' }), new ShellToken({ command: 'echo `date`' })],
       }),
     ],
     spawn: (command) =>

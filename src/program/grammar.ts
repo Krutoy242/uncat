@@ -216,7 +216,17 @@ export const syntaxOf = (grammar: {
   return [...bodyEntries, ...scannerEntries, ...fragmentEntries]
 }
 
-const backtick = (token: string): string => (token.includes('`') ? `\`\` ${token} \`\`` : `\`${token}\``)
+export const maxBacktickRun = (text: string): number => {
+  let max = 0
+  for (const [run] of text.matchAll(/`+/g)) if (run.length > max) max = run.length
+  return max
+}
+
+const backtick = (token: string): string => {
+  const max = maxBacktickRun(token)
+  const fence = '`'.repeat(max + 1)
+  return max > 0 ? `${fence} ${token} ${fence}` : `${fence}${token}${fence}`
+}
 
 export const formatSyntaxMarkdown = (grammar: {
   readonly bodies: ReadonlyArray<Body>

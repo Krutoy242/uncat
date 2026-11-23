@@ -5,11 +5,13 @@
  * without naming a single feature or writing a single concrete token.
  */
 import { mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises'
-import { extname, isAbsolute, join, relative } from 'node:path'
-import { platform } from 'node:process'
+import { extname, isAbsolute, join, relative, resolve } from 'node:path'
+import { execPath, platform } from 'node:process'
+import { pathToFileURL } from 'node:url'
 import { performance } from 'node:perf_hooks'
 import { assert, describe, expect, it } from '@effect/vitest'
 import { Arbitrary, Effect, Exit, Predicate, Schema } from 'effect'
+import spawn from 'nano-spawn'
 import * as mr from 'multi-integer-range'
 import { Ahead, Ambient } from '../src/kernel/index.ts'
 import { Lines, diagnostics, expand, recognize, render, visit } from '../src/program/engine.ts'
@@ -533,6 +535,21 @@ const directoryBody = program.bodies.find(
   (candidate) =>
     candidate.samples.length > 0 && candidate.samples.every((sample) => encode(candidate.codec, sample).endsWith('/')),
 )
+
+const shellFeature = features.find((feature) => feature.refine(base(), base()).spawn !== undefined)?.name
+
+const shellBody = program.bodies.find((body) => body.feature === shellFeature)
+
+const shellSettingKey = program.settings.find((s) => s.kind === 'flag' && s.fallback === true)?.key
+const shellSettings = shellSettingKey !== undefined ? { [shellSettingKey]: true } : {}
+
+const envelopeOf = (rendered: string): { readonly head: string; readonly close: string; readonly body: string } => {
+  const lines = rendered.trim().split('\n')
+  const head = lines[0] ?? ''
+  const close = lines[lines.length - 1] ?? ''
+  const body = lines.slice(1, -1).join('\n')
+  return { head, close, body }
+}
 
 const holdsLine = (output: string, text: string): boolean => output.split('\n').includes(text)
 
@@ -1903,6 +1920,500 @@ describe('bounded traversal and shell resilience', () => {
           within(root, { shell: true }),
         )
         assert.strictEqual(result.exitCode, 0)
+      }),
+    ),
+  )
+})
+
+describe('shell command grammar and backtick resilience', () => {
+  it.live('a plain shell token executes end-to-end via both API and CLI under default settings', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(shellBody, 'no shell body found')
+        if (shellBody === undefined) return
+        const sample = shellBody.samples[0]
+        assert.isTrue(Predicate.isObject(sample), 'no shell sample found')
+        if (!Predicate.isObject(sample)) return
+        const workdirKey = program.settings.find((s) => s.kind === 'value' && s.fallback === '')?.key
+        assert.isDefined(workdirKey, 'no workdir setting found')
+        if (workdirKey === undefined) return
+        const ast = cloneWith(sample, { command: "printf '%s%s' plain _ok" })
+        const token = print(shellBody, encode(shellBody.codec, ast), program.fragments, {})
+        const apiOutcome = yield* execute(
+          program,
+          new Request({
+            input: undefined,
+            output: undefined,
+            text: token,
+            settings: { [workdirKey]: root },
+            present: false,
+          }),
+        )
+        assert.strictEqual(apiOutcome.report.diagnostics.length, 0)
+        const apiEnv = envelopeOf(apiOutcome.text)
+        assert.include(apiEnv.head, 'exit="0"', 'API shell command exited non-zero')
+        assert.strictEqual(apiEnv.body, 'plain_ok', 'API shell stdout mismatch')
+        const cliResult = yield* Effect.promise(() =>
+          spawn(
+            execPath,
+            [
+              '--import',
+              pathToFileURL(resolve(process.cwd(), 'build/register.ts')).href,
+              resolve(process.cwd(), 'src/cli.ts'),
+              '-',
+            ],
+            {
+              stdin: { string: `${token}\n` },
+              cwd: root,
+            },
+          ),
+        )
+        const cliEnv = envelopeOf(cliResult.stdout)
+        assert.include(cliEnv.head, 'exit="0"', 'CLI shell command exited non-zero')
+        assert.strictEqual(cliEnv.body, 'plain_ok', 'CLI stdout mismatch')
+      }),
+    ),
+  )
+
+  it('shell codec round-trips commands containing single and double backticks', () => {
+    assert.isDefined(shellBody, 'no shell body found')
+    if (shellBody === undefined) return
+    const sample = shellBody.samples[0]
+    assert.isTrue(Predicate.isObject(sample), 'no shell sample found')
+    if (!Predicate.isObject(sample)) return
+    for (const cmd of [
+      'echo `printf ok`',
+      "printf %s '`x`'",
+      'echo ``nested``',
+      '`echo hi`',
+      'echo `hi` there',
+      ' ',
+      '  ',
+      ' echo ',
+      '`',
+      '``',
+      ' `hi`',
+      '`hi` ',
+    ]) {
+      const ast = cloneWith(sample, { command: cmd })
+      const encoded = encode(shellBody.codec, ast)
+      const decoded = decode(shellBody.codec, encoded)
+      assert.isTrue(Exit.isSuccess(decoded), `decoding failed for ${cmd}`)
+      if (Exit.isSuccess(decoded) && Predicate.hasProperty(decoded.value, 'command')) {
+        assert.strictEqual(decoded.value.command, cmd)
+        const reencoded = encode(shellBody.codec, decoded.value)
+        assert.strictEqual(reencoded, encoded)
+      }
+    }
+  })
+
+  it.live('multi-backtick shell tokens are recognized and expanded without truncating commands', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(shellBody, 'no shell body found')
+        if (shellBody === undefined) return
+        const sample = shellBody.samples[0]
+        assert.isTrue(Predicate.isObject(sample), 'no shell sample found')
+        if (!Predicate.isObject(sample)) return
+        const command = "echo `printf '%s%s' tick _ok`"
+        const ast = cloneWith(sample, { command })
+        const token = print(shellBody, encode(shellBody.codec, ast), program.fragments, {})
+        const recognized = yield* recognize(program, token, whole).pipe(within(root))
+        assert.strictEqual(recognized.length, 1, 'multi-backtick token not recognized as a single node')
+        assert.strictEqual(recognized[0]?.meta.feature, shellBody.feature)
+        const output = yield* expandText(token).pipe(within(root, shellSettings))
+        const env = envelopeOf(output)
+        assert.include(env.head, 'exit="0"', 'backtick shell command exited non-zero')
+        assert.strictEqual(env.body, 'tick_ok', 'backtick shell command failed to execute or truncated stdout')
+      }),
+    ),
+  )
+
+  it.live('multi-backtick shell token sharing a line with a file token preserves both', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(shellBody, 'no shell body found')
+        assert.isDefined(directFileBody, 'no direct file body found')
+        if (shellBody === undefined || directFileBody === undefined) return
+        yield* plant(root, { 'neighbor.txt': 'neighbor payload\n' })
+        const sample = shellBody.samples[0]
+        assert.isTrue(Predicate.isObject(sample), 'no shell sample found')
+        if (!Predicate.isObject(sample)) return
+        const ast = cloneWith(sample, { command: "echo `printf '%s%s' shared _ok`" })
+        const shellTok = print(shellBody, encode(shellBody.codec, ast), program.fragments, {})
+        const fTok = fileToken('neighbor.txt')
+        const sharedLine = `${shellTok} ${fTok}`
+        const recognized = yield* recognize(program, sharedLine, whole).pipe(within(root))
+        assert.isTrue(recognized.some((n) => n.meta.feature === shellBody.feature))
+        assert.isTrue(recognized.some((n) => n.meta.feature === directFileBody.feature))
+      }),
+    ),
+  )
+
+  it.live('multi-backtick shell token expands idempotently', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(shellBody, 'no shell body found')
+        if (shellBody === undefined) return
+        const sample = shellBody.samples[0]
+        assert.isTrue(Predicate.isObject(sample), 'no shell sample found')
+        if (!Predicate.isObject(sample)) return
+        const ast = cloneWith(sample, { command: "echo `printf '%s%s' idem _ok`" })
+        const token = print(shellBody, encode(shellBody.codec, ast), program.fragments, {})
+        const once = yield* expandText(token).pipe(within(root, shellSettings))
+        const twice = yield* expandText(once).pipe(within(root, shellSettings))
+        assert.strictEqual(twice, once)
+      }),
+    ),
+  )
+
+  it.live('raw and escaped multi-backtick shell tokens expand raw or render literally', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(shellBody, 'no shell body found')
+        if (shellBody === undefined) return
+        const sample = shellBody.samples[0]
+        assert.isTrue(Predicate.isObject(sample), 'no shell sample found')
+        if (!Predicate.isObject(sample)) return
+        const command = "echo `printf '%s%s' raw _ok`"
+        const ast = cloneWith(sample, { command })
+        const plainToken = print(shellBody, encode(shellBody.codec, ast), program.fragments, {})
+        const rawFrag = program.fragments.find(
+          (f) => f.position === 'prefix' && f.pattern(shellBody.sigil) === escapeRegex(shellBody.sigil),
+        )
+        const leadFrag = program.fragments.find((f) => f.position === 'lead')
+        assert.isDefined(rawFrag, 'no raw prefix fragment found')
+        assert.isDefined(leadFrag, 'no lead fragment found')
+        if (rawFrag !== undefined) {
+          const rawMark = { [rawFrag.feature]: encode(rawFrag.codec, rawFrag.samples(shellBody.sigil)[0]) }
+          const rawToken = print(shellBody, encode(shellBody.codec, ast), program.fragments, rawMark)
+          const rawOutput = yield* expandText(rawToken).pipe(within(root, shellSettings))
+          assert.strictEqual(rawOutput.trim(), 'raw_ok')
+        }
+        if (leadFrag !== undefined) {
+          const leadMark = { [leadFrag.feature]: encode(leadFrag.codec, leadFrag.samples(shellBody.sigil)[0]) }
+          const escToken = print(shellBody, encode(shellBody.codec, ast), program.fragments, leadMark)
+          const escOutput = yield* expandText(escToken).pipe(within(root, shellSettings))
+          assert.strictEqual(escOutput.trim(), plainToken.trim())
+          assert.notInclude(escOutput, 'raw_ok')
+        }
+      }),
+    ),
+  )
+})
+
+describe('envelope tag parsing and non-standalone closer resilience', () => {
+  it.live('glued closing tag does not swallow subsequent blocks', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(directFileBody, 'no direct file body found')
+        yield* plant(root, { 'a.txt': 'payload A\n', 'b.txt': 'payload B\n', 'c.txt': 'payload C\n' })
+        const tokenA = fileToken('a.txt')
+        const tokenB = fileToken('b.txt')
+        const tokenC = fileToken('c.txt')
+        const renderedA = yield* expandText(tokenA).pipe(within(root))
+        const renderedC = yield* expandText(tokenC).pipe(within(root))
+        const { head: headA, close: closeA, body: bodyA } = envelopeOf(renderedA)
+        const glued = `${headA}\n${bodyA}${closeA}\n\n${tokenB}\n\n${renderedC}`
+        const attested = yield* program.attest(glued).pipe(within(root))
+        const chunks = program.chunks(glued)
+        assert.strictEqual(attested.length, 2, 'glued closing tag dropped or swallowed a block')
+        assert.strictEqual(chunks.length, 2, 'chunks must report both distinct blocks')
+        const expanded = yield* expandText(glued).pipe(within(root))
+        assert.include(expanded, 'payload B', 'intervening tokenB was swallowed')
+      }),
+    ),
+  )
+
+  it.live('indented closing tag and trailing prose does not swallow subsequent blocks', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(directFileBody, 'no direct file body found')
+        yield* plant(root, { 'a.txt': 'payload A\n', 'b.txt': 'payload B\n', 'c.txt': 'payload C\n' })
+        const tokenA = fileToken('a.txt')
+        const tokenB = fileToken('b.txt')
+        const tokenC = fileToken('c.txt')
+        const renderedA = yield* expandText(tokenA).pipe(within(root))
+        const renderedC = yield* expandText(tokenC).pipe(within(root))
+        const { head: headA, close: closeA, body: bodyA } = envelopeOf(renderedA)
+        const indented = `${headA}\n${bodyA}\n  ${closeA} trailing note\n\n${tokenB}\n\n${renderedC}`
+        const attested = yield* program.attest(indented).pipe(within(root))
+        assert.strictEqual(attested.length, 2, 'indented closing tag swallowed a block')
+        const expanded = yield* expandText(indented).pipe(within(root))
+        assert.include(expanded, 'payload B')
+      }),
+    ),
+  )
+
+  it.live('single-line envelope is attested and masks its span without swallowing following tokens', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(directFileBody, 'no direct file body found')
+        yield* plant(root, { 'a.txt': 'payload A\n', 'b.txt': 'payload B\n' })
+        const tokenA = fileToken('a.txt')
+        const tokenB = fileToken('b.txt')
+        const renderedA = yield* expandText(tokenA).pipe(within(root))
+        const { head: headA, close: closeA } = envelopeOf(renderedA)
+        const singleLine = `${headA}${tokenB}${closeA}\n\n${tokenB}`
+        const attested = yield* program.attest(singleLine).pipe(within(root))
+        assert.strictEqual(attested.length, 1, 'single line envelope not attested')
+        const expanded = yield* expandText(singleLine).pipe(within(root))
+        assert.strictEqual(expanded.split('payload B').length - 1, 1, 'tokenB inside body was not masked')
+      }),
+    ),
+  )
+
+  it.live('unclosed opening tag does not swallow subsequent valid blocks', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(directFileBody, 'no direct file body found')
+        yield* plant(root, { 'a.txt': 'payload A\n', 'b.txt': 'payload B\n', 'c.txt': 'payload C\n' })
+        const tokenA = fileToken('a.txt')
+        const tokenB = fileToken('b.txt')
+        const tokenC = fileToken('c.txt')
+        const renderedA = yield* expandText(tokenA).pipe(within(root))
+        const renderedC = yield* expandText(tokenC).pipe(within(root))
+        const { head: headA } = envelopeOf(renderedA)
+        const unclosed = `${headA}\nunclosed body\n\n${tokenB}\n\n${renderedC}`
+        const attested = yield* program.attest(unclosed).pipe(within(root))
+        assert.strictEqual(attested.length, 1, 'only valid block C should be attested')
+        const expanded = yield* expandText(unclosed).pipe(within(root))
+        assert.include(expanded, 'payload B', 'unclosed opening tag swallowed tokenB')
+      }),
+    ),
+  )
+
+  it.live('nested literal envelopes span to the outer closing tag without falsely attesting inner examples', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(directFileBody, 'no direct file body found')
+        yield* plant(root, { 'a.txt': 'payload A\n', 'b.txt': 'payload B\n' })
+        const tokenA = fileToken('a.txt')
+        const tokenB = fileToken('b.txt')
+        const renderedA = yield* expandText(tokenA).pipe(within(root))
+        const renderedB = yield* expandText(tokenB).pipe(within(root))
+        const { head: headA, close: closeA } = envelopeOf(renderedA)
+        const nested = `${headA}\n${renderedB}\n${closeA}`
+        const attested = yield* program.attest(nested).pipe(within(root))
+        const chunks = program.chunks(nested)
+        assert.strictEqual(attested.length, 1, 'only outer envelope must be attested')
+        assert.strictEqual(chunks.length, 1, 'inner literal example must not emit a shard cut chunk')
+        assert.strictEqual(chunks[0]?.to.line, nested.split('\n').length, 'outer block truncated at inner closer')
+        const expanded = yield* expandText(`${nested}\n\n${tokenB}`).pipe(within(root))
+        assert.isFalse(program.chunks(expanded).some((c) => c.reference), 'inner literal example falsely deduplicated real tokenB')
+      }),
+    ),
+  )
+
+  it.live('mention of closing tag mid-line inside content preserves idempotence and masks tokens', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(directFileBody, 'no direct file body found')
+        yield* plant(root, { 'a.txt': 'payload A\n', 'b.txt': 'payload B\n' })
+        const tokenA = fileToken('a.txt')
+        const tokenB = fileToken('b.txt')
+        const renderedA = yield* expandText(tokenA).pipe(within(root))
+        const { head: headA, close: closeA } = envelopeOf(renderedA)
+        for (const sample of [
+          `Prose mentioning \`${closeA}\` in text`,
+          `Prose mentioning \`\`${closeA}\`\` in text`,
+          `Prose mentioning ${closeA} in unbackticked text`,
+        ]) {
+          const mention = `${headA}\n${sample}\n${tokenB}\n${closeA}`
+          const chunks = program.chunks(mention)
+          assert.strictEqual(chunks.length, 1, 'mid-line mention broke chunk boundaries')
+          assert.strictEqual(chunks[0]?.to.line, mention.split('\n').length)
+          const once = yield* expandText(mention).pipe(within(root))
+          assert.notInclude(once, 'payload B', 'tokenB inside block was exposed')
+          const twice = yield* expandText(once).pipe(within(root))
+          assert.strictEqual(twice, once, 'mid-line mention broke idempotence')
+        }
+      }),
+    ),
+  )
+
+  it.live('indented tag example inside a valid block does not truncate block or expose subsequent tokens', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(directFileBody, 'no direct file body found')
+        yield* plant(root, { 'a.txt': 'payload A\n', 'b.txt': 'payload B\n' })
+        const tokenA = fileToken('a.txt')
+        const tokenB = fileToken('b.txt')
+        const renderedA = yield* expandText(tokenA).pipe(within(root))
+        const { head: headA, close: closeA } = envelopeOf(renderedA)
+        const indentedExample = `${headA}\n  ${headA}\n  hi\n  ${closeA}\n${tokenB}\n${closeA}`
+        const chunks = program.chunks(indentedExample)
+        assert.strictEqual(chunks.length, 1, 'indented closer falsely truncated block')
+        assert.strictEqual(chunks[0]?.to.line, indentedExample.split('\n').length)
+        const expanded = yield* expandText(indentedExample).pipe(within(root))
+        assert.notInclude(expanded, 'payload B', 'tokenB inside block was exposed and expanded')
+      }),
+    ),
+  )
+
+  it.live('prose closer followed by nested example and outer closer spans entire block', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(directFileBody, 'no direct file body found')
+        yield* plant(root, { 'a.txt': 'payload A\n', 'b.txt': 'payload B\n', 'c.txt': 'payload C\n' })
+        const tokenA = fileToken('a.txt')
+        const tokenB = fileToken('b.txt')
+        const tokenC = fileToken('c.txt')
+        const renderedA = yield* expandText(tokenA).pipe(within(root))
+        const renderedB = yield* expandText(tokenB).pipe(within(root))
+        const { head: headA, close: closeA } = envelopeOf(renderedA)
+        const proseThenNested = `${headA}\nAlways close with ${closeA}\n${renderedB}\n${tokenC}\n${closeA}`
+        const chunks = program.chunks(proseThenNested)
+        assert.strictEqual(chunks.length, 1, 'prose closer prematurely truncated block')
+        assert.strictEqual(chunks[0]?.to.line, proseThenNested.split('\n').length)
+        const expanded = yield* expandText(proseThenNested).pipe(within(root))
+        assert.notInclude(expanded, 'payload C', 'tokenC inside block was exposed and expanded')
+        assert.include(expanded, tokenC, 'tokenC was not preserved verbatim')
+      }),
+    ),
+  )
+
+  it.live('glued or indented closing tag with no following block is attested', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(directFileBody, 'no direct file body found')
+        yield* plant(root, { 'a.txt': 'payload A\n' })
+        const tokenA = fileToken('a.txt')
+        const renderedA = yield* expandText(tokenA).pipe(within(root))
+        const { head: headA, close: closeA, body: bodyA } = envelopeOf(renderedA)
+        const gluedSolo = `${headA}\n${bodyA}${closeA}`
+        const attestedGlued = yield* program.attest(gluedSolo).pipe(within(root))
+        assert.strictEqual(attestedGlued.length, 1)
+        const indentedSolo = `${headA}\n${bodyA}\n  ${closeA}`
+        const attestedIndented = yield* program.attest(indentedSolo).pipe(within(root))
+        assert.strictEqual(attestedIndented.length, 1)
+      }),
+    ),
+  )
+
+  it.live('consecutive glued blocks are both attested', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(directFileBody, 'no direct file body found')
+        yield* plant(root, { 'a.txt': 'payload A\n', 'b.txt': 'payload B\n' })
+        const tokenA = fileToken('a.txt')
+        const tokenB = fileToken('b.txt')
+        const renderedA = yield* expandText(tokenA).pipe(within(root))
+        const renderedB = yield* expandText(tokenB).pipe(within(root))
+        const { head: headA, close: closeA, body: bodyA } = envelopeOf(renderedA)
+        const { head: headB, close: closeB, body: bodyB } = envelopeOf(renderedB)
+        const consecutive = `${headA}\n${bodyA}${closeA}\n${headB}\n${bodyB}${closeB}`
+        const attested = yield* program.attest(consecutive).pipe(within(root))
+        assert.strictEqual(attested.length, 2)
+      }),
+    ),
+  )
+
+  it.live('prose ending with a closer tag inside a valid block does not truncate the block', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(directFileBody, 'no direct file body found')
+        yield* plant(root, { 'a.txt': 'payload A\n' })
+        const tokenA = fileToken('a.txt')
+        const renderedA = yield* expandText(tokenA).pipe(within(root))
+        const { head: headA, close: closeA } = envelopeOf(renderedA)
+        const proseEnding = `${headA}\nAlways close with ${closeA}\nreal content line\n${closeA}`
+        const chunks = program.chunks(proseEnding)
+        assert.strictEqual(chunks.length, 1)
+        assert.strictEqual(chunks[0]?.to.line, proseEnding.split('\n').length)
+      }),
+    ),
+  )
+
+  it.live('unclosed tag mention in backticks or prose inside a valid block does not break closer matching', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(directFileBody, 'no direct file body found')
+        yield* plant(root, { 'a.txt': 'payload A\n' })
+        const tokenA = fileToken('a.txt')
+        const renderedA = yield* expandText(tokenA).pipe(within(root))
+        const { head: headA, close: closeA } = envelopeOf(renderedA)
+        const proseOpener = `${headA}\nSee \`${headA}\` in prose\n${closeA}`
+        const attested = yield* program.attest(proseOpener).pipe(within(root))
+        assert.strictEqual(attested.length, 1)
+      }),
+    ),
+  )
+
+  it.live('multi-line envelope starting content on the opening line is attested', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(directFileBody, 'no direct file body found')
+        yield* plant(root, { 'a.txt': 'payload A\n' })
+        const tokenA = fileToken('a.txt')
+        const renderedA = yield* expandText(tokenA).pipe(within(root))
+        const { head: headA, close: closeA } = envelopeOf(renderedA)
+        const startingOnOpen = `${headA} line 1\nline 2\n${closeA}`
+        const attested = yield* program.attest(startingOnOpen).pipe(within(root))
+        assert.strictEqual(attested.length, 1)
+      }),
+    ),
+  )
+
+  it.live('CRLF single-line envelope passed directly to attest and chunks is recognized', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(directFileBody, 'no direct file body found')
+        yield* plant(root, { 'a.txt': 'payload A\n' })
+        const tokenA = fileToken('a.txt')
+        const renderedA = yield* expandText(tokenA).pipe(within(root))
+        const { head: headA, close: closeA, body: bodyA } = envelopeOf(renderedA)
+        const crlfSingle = `${headA}${bodyA}${closeA}\r\n`
+        const attested = yield* program.attest(crlfSingle).pipe(within(root))
+        const chunks = program.chunks(crlfSingle)
+        assert.strictEqual(attested.length, 1)
+        assert.strictEqual(chunks.length, 1)
+      }),
+    ),
+  )
+
+  it.live('CRLF request text and stdin are normalized and executed without corruption', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(directFileBody, 'no direct file body found')
+        if (directFileBody === undefined) return
+        yield* plant(root, { 'crlf.txt': 'hello crlf\n' })
+        const token = fileToken('crlf.txt')
+        const workdirKey = program.settings.find((s) => s.kind === 'value' && s.fallback === '')?.key
+        assert.isDefined(workdirKey, 'no workdir setting found')
+        if (workdirKey === undefined) return
+        const resText = yield* execute(
+          program,
+          new Request({
+            input: undefined,
+            output: undefined,
+            text: `leading prose\r\n${token}\r\ntrailing prose\r\n`,
+            settings: { [workdirKey]: root },
+            present: false,
+          }),
+        )
+        assert.include(resText.text, 'hello crlf')
+        assert.notInclude(resText.text, '\r')
       }),
     ),
   )

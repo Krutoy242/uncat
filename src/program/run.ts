@@ -75,7 +75,7 @@ class Origin extends Data.Class<{
 const origin = Effect.fnUntraced(function* (program: Program, request: Request, root: string) {
   if (request.text !== undefined)
     return new Origin({
-      text: request.text,
+      text: request.text.replace(/\r\n?/g, '\n'),
       scope: root,
       identity: '',
       target: request.output === undefined ? undefined : resolve(root, request.output),
@@ -93,7 +93,7 @@ const origin = Effect.fnUntraced(function* (program: Program, request: Request, 
     catch: (cause) => fault('stdin', `cannot read standard input: ${String(cause)}`, '', ''),
   })
   return new Origin({
-    text,
+    text: text.replace(/\r\n?/g, '\n'),
     scope: root,
     identity: '',
     target: request.output === undefined ? undefined : resolve(root, request.output),
