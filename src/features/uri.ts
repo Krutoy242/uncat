@@ -8,12 +8,12 @@ import { Context, Effect, Layer, Option, Schema, SchemaGetter } from 'effect'
 import { LinkifyIt } from 'linkify-it'
 import * as mr from 'multi-integer-range'
 import { lineFragment } from '../program/grammar.ts'
-import { Hit, Scanner, Span } from '../program/model.ts'
+import { Fault, Hit, Scanner, Span } from '../program/model.ts'
 import { Feature, defineFeature, owns, requirePort } from '../program/program.ts'
 
 const NAME = 'uri'
 
-const TAIL = /\/\/(?:\/|[A-Za-z]:\/)[^\s<>"'`()[\]]*[^\s<>"'`()[\].,;:!?]/y
+const TAIL = /\/\/\/[^\s<>"'`()[\]]*[^\s<>"'`()[\].,;:!?]/y
 
 class UriToken extends Schema.Class<UriToken>('uncat/uri/UriToken')({
   path: Schema.String.check(
@@ -104,9 +104,23 @@ export const feature: Feature = defineFeature({
       const lines = lineFragment(node.payload.fragment)
       return lines === undefined ? base.extent(node, total) : mr.intersect(base.extent(node, total), lines)
     },
-    interpret: (node) =>
-      owns(NAME)(node) && Schema.is(UriToken)(node.payload)
-        ? Effect.map(self.open(fileURLToPath(`file://${node.payload.path}`)), (source) => [source])
-        : base.interpret(node),
+    interpret: (node) => {
+      const token = node.payload
+      return owns(NAME)(node) && Schema.is(UriToken)(token)
+        ? Effect.flatMap(
+            Effect.try({
+              try: () => fileURLToPath(`file://${token.path}`),
+              catch: (cause) =>
+                new Fault({
+                  code: 'invalid-uri',
+                  message: `file://${token.path} cannot be resolved`,
+                  subject: `file://${token.path}`,
+                  hint: cause instanceof Error ? cause.message : String(cause),
+                }),
+            }),
+            (path) => Effect.map(self.open(path), (source) => [source]),
+          )
+        : base.interpret(node)
+    },
   }),
 })

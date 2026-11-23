@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { Effect, Schema, SchemaGetter } from 'effect'
 import * as mr from 'multi-integer-range'
 import { lineFragment } from '../program/grammar.ts'
-import { Body, verbatim } from '../program/model.ts'
+import { Body, Fault, verbatim } from '../program/model.ts'
 import { Feature, defineFeature, owns } from '../program/program.ts'
 
 const NAME = 'link'
@@ -46,14 +46,26 @@ const syntaxCodec = Schema.String.check(Schema.isPattern(new RegExp(`^(?:${PATTE
   }),
 )
 
-const split = (target: string): { readonly path: string; readonly fragment: string } => {
+const fragmentOf = (target: string): string => {
   const hash = target.indexOf('#')
-  const path = hash === -1 ? target : target.slice(0, hash)
-  return {
-    path: path.startsWith('file:') ? fileURLToPath(path) : decodeURIComponent(path),
-    fragment: hash === -1 ? '' : target.slice(hash + 1),
-  }
+  return hash === -1 ? '' : target.slice(hash + 1)
 }
+
+const pathOf = (target: string): Effect.Effect<string, Fault> =>
+  Effect.try({
+    try: () => {
+      const hash = target.indexOf('#')
+      const raw = hash === -1 ? target : target.slice(0, hash)
+      return raw.startsWith('file:') ? fileURLToPath(raw) : decodeURIComponent(raw)
+    },
+    catch: (cause) =>
+      new Fault({
+        code: 'invalid-uri',
+        message: `${target} cannot be resolved`,
+        subject: target,
+        hint: cause instanceof Error ? cause.message : String(cause),
+      }),
+  })
 
 export const feature: Feature = defineFeature({
   name: NAME,
@@ -79,12 +91,12 @@ export const feature: Feature = defineFeature({
     ],
     extent: (node, total) => {
       if (!owns(NAME)(node) || !Schema.is(LinkToken)(node.payload)) return base.extent(node, total)
-      const lines = lineFragment(split(node.payload.target).fragment)
+      const lines = lineFragment(fragmentOf(node.payload.target))
       return lines === undefined ? base.extent(node, total) : mr.intersect(base.extent(node, total), lines)
     },
     interpret: (node) =>
       owns(NAME)(node) && Schema.is(LinkToken)(node.payload)
-        ? Effect.map(self.open(split(node.payload.target).path), (source) => [source])
+        ? Effect.flatMap(pathOf(node.payload.target), (path) => Effect.map(self.open(path), (source) => [source]))
         : base.interpret(node),
   }),
 })

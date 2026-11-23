@@ -90,7 +90,7 @@ describe('architecture', () => {
   it.effect('every source opens with a single wrapped sentence', () =>
     Effect.gen(function* () {
       for (const { file, text } of yield* sources) {
-        const body = text.replace(/^#!.*\n/, '')
+        const body = text.replace(/^#!.*\r?\n/, '').replace(/\r\n/g, '\n')
         const header = /^\/\*\n((?: \*.*\n)+?) \*\/\n/.exec(body)
         assert.isNotNull(header, `${basename(file)} lacks a header comment`)
         const lines = (header?.[1] ?? '').split('\n').filter((line) => line !== '')

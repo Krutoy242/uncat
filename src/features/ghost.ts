@@ -6,7 +6,7 @@
 import { Effect } from 'effect'
 import { MagicString } from 'magic-string'
 import * as mr from 'multi-integer-range'
-import { Lines, collapse, merge, visit } from '../program/engine.ts'
+import { Lines, collapseAll, merge, visit } from '../program/engine.ts'
 import {
   Attestation,
   Branch,
@@ -40,13 +40,13 @@ const hasActiveNodes = (expansion: Expansion | undefined): boolean =>
     (expanded) => expanded.literal === undefined && expanded.fault === undefined && expanded.branches.length > 0,
   )
 
-const proseOf = (expansion: Expansion): { readonly lines: Lines; readonly code: MagicString } => {
+const proseOf = (
+  expansion: Expansion,
+): { readonly lines: Lines; readonly code: MagicString; readonly lineStartOf: (offset: number) => number } => {
   const lines = new Lines(expansion.text)
   const code = new MagicString(expansion.text)
-  for (const expanded of expansion.nodes) {
-    if (expanded.literal !== undefined) collapse(code, lines, expanded, expanded.literal)
-  }
-  return { lines, code }
+  const lineStartOf = collapseAll(code, lines, expansion.nodes, expansion.window)
+  return { lines, code, lineStartOf }
 }
 
 const sliceWindow = (lines: Lines, code: MagicString, window: mr.MIR, from: number, to: number): string => {
@@ -170,7 +170,7 @@ const renderGhost = (
 
   function itemsOf(expansion: Expansion, level: number): Effect.Effect<ReadonlyArray<string>> {
     return Effect.gen(function* () {
-      const { lines, code } = proseOf(expansion)
+      const { lines, code, lineStartOf } = proseOf(expansion)
       const active = expansion.nodes.filter(
         (expanded) => expanded.literal === undefined && expanded.fault === undefined && expanded.branches.length > 0,
       )
@@ -178,9 +178,10 @@ const renderGhost = (
       let cursor = 0
       let carry = ''
       for (const expanded of active) {
-        const { span, placement, label } = expanded.node.meta
+        const { span, placement } = expanded.node.meta
+        const label = program.label(expanded.node, expanded.branches)
         const hoist = level < reveal && placement === 'inline'
-        const lineStart = lines.start(lines.lineOf(span.start))
+        const lineStart = lineStartOf(span.start)
         const sameLine = hoist && carry !== '' && lineStart < cursor
         if (sameLine) {
           carry += `${sliceWindow(lines, code, expansion.window, cursor, span.start)}${label}`

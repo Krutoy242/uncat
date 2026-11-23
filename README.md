@@ -20,7 +20,7 @@ npm i -g uncat      # zero runtime dependencies, Node.js 26+
 - `@file.txt` — File content
 - `@path/` — Directory tree
 - `@path/**/*`, `@./*` — Glob respecting .gitignore (anchored ./ skips ignore)
-- `@[file with spaces.txt]` — Path with spaces or special characters
+- `@[file with spaces.txt]`, `@[file1.txt|file2.txt|]` — Path with spaces or fallback alternatives (trailing | elides misses)
 - `@[doc](path.ts)`, `@[doc](file:///path#L1-5)` — Markdown link to a path or file URI
 - `@##comment`, `@##[spaced comment]` — Comment stripped with surrounding whitespace
 - `@:clipboard` — System clipboard content
@@ -49,6 +49,8 @@ echo 'world !!`pwd`' > ~/index.txt
 
 cd; echo @@dir/inside.txt | uncat # hello ~
 ```
+
+- **Fallback Alternation & Optional Elision**: `@[first.txt|second.txt|]` tries targets in order and expands the first that exists. An optional trailing `|` elides the token when all alternatives miss, collapsing cleanly with surrounding whitespace and blank lines like `@##`. Non-`not-found` faults (such as directories, binary files, or empty slices) halt expansion and are never suppressed by `|`. When hoisted into prose, the inline label resolves to the successfully expanded target rather than the full pattern.
 
 - **Deduplication (Two-Pass Canonical Widening)**:
   - merging overlaps: `@file.ts:1-5 @file.ts:3-8` → single wrapped file `1-8` + attestation reference for second

@@ -54,7 +54,7 @@ const size = (bytes: number): string =>
 class Row {
   readonly id: string
   readonly parent: string
-  readonly label: string
+  label: string
   readonly depth: number
   state: 'running' | 'done' | 'fault' = 'running'
   bytes = 0
@@ -75,6 +75,19 @@ class Board {
   finished = 0
   ticks = 0
   apply(signal: Signal): void {
+    if (signal.kind === 'skip') {
+      const purge = (id: string) => {
+        for (const [key, r] of this.rows) {
+          if (r.parent === id) {
+            purge(key)
+            this.rows.delete(key)
+          }
+        }
+      }
+      purge(signal.id)
+      this.rows.delete(signal.id)
+      return
+    }
     const row = this.rows.get(signal.id)
     if (signal.kind === 'begin') this.started = performance.now()
     else if (signal.kind === 'open') this.rows.set(signal.id, new Row(signal))
@@ -82,7 +95,10 @@ class Board {
     else if (signal.kind === 'end') this.finished = performance.now()
     else if (signal.kind === 'fault' && row === undefined) this.notes.push(signal.detail)
     if (row === undefined) return
-    if (signal.kind === 'close') row.state = 'done'
+    if (signal.kind === 'close') {
+      row.state = 'done'
+      row.label = signal.label
+    }
     if (signal.kind === 'fault') row.state = 'fault'
     row.bytes = signal.bytes
     row.detail = signal.detail
@@ -185,7 +201,7 @@ const makeHudPort = () => {
     if (signal.kind === 'end') {
       stopTimer()
       draw(true)
-    } else if (signal.kind === 'begin' || signal.kind === 'open') {
+    } else if (signal.kind === 'begin' || signal.kind === 'open' || signal.kind === 'skip') {
       draw(true)
     } else {
       draw(false)

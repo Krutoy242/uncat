@@ -5,17 +5,17 @@
  * without naming a single feature or writing a single concrete token.
  */
 import { mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises'
-import { extname, join, relative } from 'node:path'
+import { extname, isAbsolute, join, relative } from 'node:path'
 import { platform } from 'node:process'
 import { performance } from 'node:perf_hooks'
 import { assert, describe, expect, it } from '@effect/vitest'
 import { Arbitrary, Effect, Exit, Predicate, Schema } from 'effect'
 import * as mr from 'multi-integer-range'
 import { Ahead, Ambient } from '../src/kernel/index.ts'
-import { Lines, expand, recognize, render, visit } from '../src/program/engine.ts'
-import { applicable, decode, encode, print, syntaxOf } from '../src/program/grammar.ts'
-import { Fault, Meta, Source, Span, WalkOptions, WalkResult } from '../src/program/model.ts'
-import { base, verdict, whole } from '../src/program/program.ts'
+import { Lines, diagnostics, expand, recognize, render, visit } from '../src/program/engine.ts'
+import { applicable, decode, encode, escapeRegex, print, syntaxOf } from '../src/program/grammar.ts'
+import { Fault, Meta, Presenter, Signal, Source, Span, WalkOptions, WalkResult } from '../src/program/model.ts'
+import { ActivePresenter, base, verdict, whole } from '../src/program/program.ts'
 import { Request, execute, resolveSettings } from '../src/program/run.ts'
 import { features, program } from '../src/program/synthesis.ts'
 import { expandText, plant, scratch, within } from './harness.ts'
@@ -99,6 +99,7 @@ const tokenCache = new Map<
   string,
   Arbitrary.Arbitrary<{
     readonly ast: unknown
+    readonly encoded: string
     readonly marks: Readonly<Record<string, string>>
     readonly token: string
   }>
@@ -128,7 +129,8 @@ const tokens = (body: (typeof program.bodies)[number], positions: ReadonlyArray<
         return on ? [[fragment.feature, text] as const] : []
       }),
     )
-    return { ast, marks: chosen, token: print(body, encode(body.codec, ast), program.fragments, chosen) }
+    const encoded = encode(body.codec, ast)
+    return { ast, encoded, marks: chosen, token: print(body, encoded, program.fragments, chosen) }
   })
   tokenCache.set(key, arb)
   return arb
@@ -251,29 +253,23 @@ describe('grammar product recognition', () => {
   const entries = syntaxOf(program)
 
   it('every body, fragment and scanner contributes non-empty documented syntax', () => {
-    const documented = new Map(entries.map((entry) => [entry.feature, entry]))
-    for (const body of program.bodies) {
-      const entry = documented.get(body.feature)
-      assert.isDefined(entry, `${body.feature} is missing from syntaxOf(program)`)
-      assert.isAbove(entry.tokens.length, 0, `${body.feature} has no syntax sample tokens`)
-      assert.notStrictEqual(entry.description.trim(), '', `${body.feature} has an empty description`)
+    const counts = new Map<string, number>()
+    for (const entry of entries) {
+      assert.isAbove(entry.tokens.length, 0, `${entry.feature} has no syntax sample tokens`)
+      assert.notStrictEqual(entry.description.trim(), '', `${entry.feature} has an empty description`)
+      counts.set(entry.feature, (counts.get(entry.feature) ?? 0) + 1)
     }
-    for (const fragment of program.fragments) {
-      const entry = documented.get(fragment.feature)
-      assert.isDefined(entry, `${fragment.feature} is missing from syntaxOf(program)`)
-      assert.isAbove(entry.tokens.length, 0, `${fragment.feature} has no syntax sample tokens`)
-      assert.notStrictEqual(entry.description.trim(), '', `${fragment.feature} has an empty description`)
+    const expected = new Map<string, number>()
+    for (const part of [...program.bodies, ...program.fragments, ...program.scanners]) {
+      expected.set(part.feature, (expected.get(part.feature) ?? 0) + 1)
     }
-    for (const scanner of program.scanners) {
-      const entry = documented.get(scanner.feature)
-      assert.isDefined(entry, `${scanner.feature} is missing from syntaxOf(program)`)
-      assert.isAbove(entry.tokens.length, 0, `${scanner.feature} has no syntax sample tokens`)
-      assert.notStrictEqual(entry.description.trim(), '', `${scanner.feature} has an empty description`)
+    for (const [feature, count] of expected) {
+      assert.strictEqual(counts.get(feature), count, `${feature}: documented syntax entry count mismatch`)
     }
   })
 
   for (const entry of entries) {
-    it.effect(`${entry.feature} documented syntax tokens are recognized as full tokens`, () =>
+    it.effect(`${entry.feature} documented syntax tokens ${entry.tokens.join(' ')} are recognized as full tokens`, () =>
       Effect.gen(function* () {
         const matchingScanner = program.scanners.find((s) => s.feature === entry.feature)
         const wrapper = matchingScanner ? armed(matchingScanner) : identityWrapper
@@ -403,6 +399,7 @@ const materialize = (raw: string): ReadonlyArray<string> => {
   const clean = (raw.split('#')[0] ?? '')
     .replace(/\*\*\//g, '.d/')
     .replace(/\*/g, 'leaf')
+    .replace(/\?/g, 'x')
     .replace(/^\.\//, '')
   const folder = clean.endsWith('/')
   const bare = folder ? clean.slice(0, -1) : clean
@@ -419,6 +416,14 @@ const strings = (value: unknown): ReadonlyArray<string> =>
 
 const pathsIn = (sample: { readonly ast: unknown; readonly token: string }): ReadonlyArray<string> =>
   strings(sample.ast).flatMap((text) => materialize(sample.token.includes(`${text}/`) ? `${text}/` : text))
+
+// Absolute payloads (a bare slash, a drive letter) escape the scratch sandbox
+// and reach the real filesystem, where time-bounded walks truncate at
+// timing-dependent points.
+const absolute = (text: string): boolean => isAbsolute(text) || /^[A-Za-z]:[\\/]/.test(text)
+
+const sandboxed = (sample: { readonly ast: unknown; readonly encoded: string }): boolean =>
+  !absolute(sample.encoded) && strings(sample.ast).every((text) => !absolute(text))
 
 const disjoint = (paths: ReadonlyArray<string>): boolean =>
   paths.every((p, i) =>
@@ -501,12 +506,16 @@ const isProseSource = (path: string): boolean => {
 
 const fileFeature = features.find((f) => f.refine(base(), base()).open !== undefined)?.name
 
+const walkFeature = features.find((f) => f.refine(base(), base()).walk !== undefined)?.name
+
 const opensFile = (body: (typeof program.bodies)[number]): boolean => {
   if (body.feature === fileFeature) return true
   const feat = features.find((f) => f.name === body.feature)
-  const refinesWalk = feat !== undefined && feat.refine(base(), base()).walk !== undefined
+  const usesWalk =
+    feat !== undefined &&
+    (feat.refine(base(), base()).walk !== undefined || (feat.requires ?? []).includes(walkFeature ?? ''))
   const hasLabel = body.samples.some((s) => Predicate.isObject(s) && typeof s.label === 'string')
-  return !refinesWalk && !hasLabel && (feat?.requires?.includes(fileFeature ?? '') ?? false)
+  return !usesWalk && !hasLabel && (feat?.requires?.includes(fileFeature ?? '') ?? false)
 }
 
 const fileBodies = program.bodies.filter(opensFile)
@@ -605,6 +614,588 @@ describe('file path grammar', () => {
   )
 })
 
+const recording = () => {
+  const kinds: Array<Signal['kind']> = []
+  const presenter = new Presenter({
+    name: 'recorder',
+    priority: -Infinity,
+    skeleton: false,
+    auto: Effect.succeed(false),
+    observe: (signal) =>
+      Effect.sync(() => {
+        kinds.push(signal.kind)
+      }),
+    present: () => Effect.void,
+  })
+  return { kinds, presenter }
+}
+
+const inspect = (root: string, text: string) => {
+  const { kinds, presenter } = recording()
+  return Effect.map(
+    Effect.gen(function* () {
+      const tree = yield* expand(program, text)
+      const attested = yield* program.attest(text)
+      return {
+        rendered: yield* render(program, tree, attested),
+        skeleton: yield* program.tree(tree, attested),
+        faults: diagnostics(tree),
+      }
+    }).pipe(within(root), Effect.provideService(ActivePresenter, presenter)),
+    (result) => ({ ...result, kinds }),
+  )
+}
+
+const alternationBody = fileBodies.find(
+  (body) =>
+    body !== directFileBody &&
+    body.samples.some((s) => Predicate.hasProperty(s, 'targets') && Predicate.hasProperty(s, 'optional')),
+)
+
+const cloneWith = (sample: object, props: object): unknown =>
+  Object.assign(Object.create(Reflect.getPrototypeOf(sample)), props)
+
+const nonOptionalAltSample = alternationBody?.samples.find(
+  (s) => Predicate.hasProperty(s, 'optional') && typeof s.optional === 'boolean' && !s.optional,
+)
+
+const optionalAltSample = alternationBody?.samples.find(
+  (s) => Predicate.hasProperty(s, 'optional') && typeof s.optional === 'boolean' && s.optional,
+)
+
+const altToken = (
+  targets: readonly [string, ...string[]],
+  optional: boolean,
+  marks: Readonly<Record<string, string>> = {},
+): string => {
+  assert.isDefined(alternationBody, 'no alternation body found')
+  if (alternationBody === undefined) return ''
+  const baseSample = (optional ? optionalAltSample : nonOptionalAltSample) ?? alternationBody.samples[0]
+  if (baseSample === undefined || !Predicate.isObject(baseSample)) return ''
+  const ast = cloneWith(baseSample, { ...baseSample, targets, optional })
+  return print(alternationBody, encode(alternationBody.codec, ast), program.fragments, marks)
+}
+
+const emptyExtentMark: Readonly<Record<string, string>> = (() => {
+  const lines = new Lines('line 1\n')
+  for (const fragment of program.fragments.filter((f) => f.position === 'suffix')) {
+    for (const sample of fragment.samples('')) {
+      const mark = encode(fragment.codec, sample)
+      const marks = { [fragment.feature]: mark }
+      if (lines.clip(program.extent(dummyNode(marks), lines.size)).length === 0) {
+        return marks
+      }
+    }
+  }
+  return {}
+})()
+
+const sliceMarkFor = (
+  total: number,
+  predicate: (extent: mr.MIR) => boolean,
+): Readonly<Record<string, string>> => {
+  for (const fragment of program.fragments.filter((f) => f.position === 'suffix')) {
+    const rawSamples = fragment.samples('')
+    const candidateMarks: Array<string> = rawSamples.map((s) => encode(fragment.codec, s))
+    for (const sample of rawSamples) {
+      if (!Predicate.isObject(sample) || !Predicate.hasProperty(sample, 'from') || !Predicate.hasProperty(sample, 'to'))
+        continue
+      for (let from = 0; from <= total; from++) {
+        for (let to = 1; to <= total; to++) {
+          const cloned = cloneWith(sample, { ...sample, from, to })
+          const exit = Effect.runSyncExit(Effect.try(() => encode(fragment.codec, cloned)))
+          if (Exit.isSuccess(exit)) candidateMarks.push(exit.value)
+        }
+      }
+    }
+    const pick = (marksList: ReadonlyArray<string>): Readonly<Record<string, string>> | undefined => {
+      for (const mark of marksList) {
+        if (Exit.isFailure(decode(fragment.codec, mark))) continue
+        const marks = { [fragment.feature]: mark }
+        if (predicate(program.extent(dummyNode(marks), total))) return marks
+      }
+      return undefined
+    }
+    const found = pick(candidateMarks)
+    if (found !== undefined) return found
+    const sampled = Effect.runSyncExit(Arbitrary.sampleEffect(matching(fragment.pattern('')), { count: 200 }))
+    const sampledFound = Exit.isSuccess(sampled) ? pick(sampled.value) : undefined
+    if (sampledFound !== undefined) return sampledFound
+  }
+  return {}
+}
+
+const lineOneSliceMark = sliceMarkFor(3, (ext) => ext.length === 1 && ext[0]?.[0] === 1 && ext[0]?.[1] === 1)
+const firstTwoLinesSliceMark = sliceMarkFor(
+  3,
+  (ext) => ext.length === 1 && ext[0]?.[0] === 1 && ext[0]?.[1] === 2,
+)
+
+const literalCollapsingBody = program.bodies.find((body) =>
+  body.samples.some((sample) => {
+    const meta = new Meta({
+      id: '0',
+      feature: body.feature,
+      text: '',
+      line: 1,
+      placement: 'standalone',
+      span: new Span({ start: 0, end: 0 }),
+      marks: {},
+      label: '',
+      tentative: false,
+    })
+    const rep = program.literal(Ahead.lift(meta)(sample))
+    return rep !== undefined && rep.collapse && rep.text === ''
+  }),
+)
+
+const makeMultiLineToken = (text: string): string => {
+  if (literalCollapsingBody === undefined) return ''
+  for (const sample of literalCollapsingBody.samples) {
+    if (!Predicate.isObject(sample)) continue
+    const cloned = cloneWith(sample, { ...sample, text })
+    const exit = Effect.runSyncExit(Effect.try(() => encode(literalCollapsingBody.codec, cloned)))
+    if (Exit.isSuccess(exit)) {
+      return print(literalCollapsingBody, exit.value, program.fragments, {})
+    }
+  }
+  return ''
+}
+
+const multiLineLiteralToken = makeMultiLineToken('line1\nline2')
+
+const labeledFileBody = program.bodies.find(
+  (body) =>
+    (features.find((f) => f.name === body.feature)?.requires?.includes(fileFeature ?? '') ?? false) &&
+    body.samples.some((s) => Predicate.isObject(s) && 'label' in s && typeof s.label === 'string'),
+)
+
+const labeledFileSample = labeledFileBody?.samples.find((s) => Predicate.isObject(s) && 'target' in s)
+
+describe('bracket alternation and recovery', () => {
+  it.effect('alternation resolves the first existing target', () =>
+    Effect.gen(function* () {
+      const root = yield* scratch
+      yield* plant(root, { 'first.txt': 'first content\n', 'second.txt': 'second content\n' })
+      const token = altToken(['first.txt', 'second.txt'], false)
+      const res = yield* inspect(root, token)
+      assert.include(res.rendered, 'first content')
+      assert.notInclude(res.rendered, 'second content')
+      assert.strictEqual(res.faults.length, 0)
+    }),
+  )
+
+  it.effect('alternation falls back to subsequent targets when earlier targets miss', () =>
+    Effect.gen(function* () {
+      const root = yield* scratch
+      yield* plant(root, { 'second.txt': 'second content\n' })
+      const token = altToken(['first.txt', 'second.txt'], false)
+      const res = yield* inspect(root, token)
+      assert.include(res.rendered, 'second content')
+      assert.strictEqual(res.faults.length, 0)
+    }),
+  )
+
+  it.effect('alternation fails with fault when all targets miss and no trailing pipe', () =>
+    Effect.gen(function* () {
+      const root = yield* scratch
+      const token = altToken(['first.txt', 'second.txt'], false)
+      const res = yield* inspect(root, token)
+      assert.isAbove(res.faults.length, 0)
+      assert.strictEqual(res.faults[0]?.code, 'not-found')
+      assert.strictEqual(res.faults[0]?.subject, 'first.txt')
+    }),
+  )
+
+  it.effect('trailing pipe elides cleanly when all targets miss', () =>
+    Effect.gen(function* () {
+      const root = yield* scratch
+      const token = altToken(['first.txt', 'second.txt'], true)
+      const res = yield* inspect(root, `before ${token} after`)
+      assert.strictEqual(res.rendered.trim(), 'before after')
+      assert.strictEqual(res.faults.length, 0)
+      assert.include(res.kinds, 'skip')
+    }),
+  )
+
+  it.effect('single target with trailing pipe elides when missing', () =>
+    Effect.gen(function* () {
+      const root = yield* scratch
+      const token = altToken(['optional.txt'], true)
+      const res = yield* inspect(root, `prefix ${token} suffix`)
+      assert.strictEqual(res.rendered.trim(), 'prefix suffix')
+      assert.strictEqual(res.faults.length, 0)
+      assert.include(res.kinds, 'skip')
+    }),
+  )
+
+  it.effect('multiple collapsing tokens on the same line collapse without dangling spaces', () =>
+    Effect.gen(function* () {
+      const root = yield* scratch
+      const a = altToken(['a.txt'], true)
+      const b = altToken(['b.txt'], true)
+      const res = yield* inspect(root, `foo ${a} ${b}`)
+      assert.strictEqual(res.rendered, 'foo')
+      assert.strictEqual(res.faults.length, 0)
+    }),
+  )
+
+  it.effect('multiple collapsing tokens on their own line collapse the entire line', () =>
+    Effect.gen(function* () {
+      const root = yield* scratch
+      const a = altToken(['a.txt'], true)
+      const b = altToken(['b.txt'], true)
+      const res = yield* inspect(root, `line1\n${a} ${b}\nline2`)
+      assert.strictEqual(res.rendered, 'line1\nline2')
+      assert.strictEqual(res.faults.length, 0)
+    }),
+  )
+
+  it.effect('consecutive collapsing tokens ending at EOF strip preceding newline', () =>
+    Effect.gen(function* () {
+      const root = yield* scratch
+      const a = altToken(['a.txt'], true)
+      const b = altToken(['b.txt'], true)
+      const res = yield* inspect(root, `line1\n${a}\n${b}`)
+      assert.strictEqual(res.rendered, 'line1')
+      assert.strictEqual(res.faults.length, 0)
+    }),
+  )
+
+  it.effect('inline label in prose resolves to the chosen branch rather than the full pattern', () =>
+    Effect.gen(function* () {
+      const root = yield* scratch
+      yield* plant(root, { 'second.txt': 'payload\n' })
+      const token = altToken(['missing.txt', 'second.txt'], false)
+      const res = yield* inspect(root, `intro ${token} outro`)
+      const expectedLabel = directFileBody?.label('second.txt', '') ?? ''
+      assert.include(res.rendered, expectedLabel)
+      assert.notInclude(res.rendered, token)
+      assert.include(res.skeleton, expectedLabel)
+    }),
+  )
+
+  it.effect('alternation does not fall back when target is a directory', () =>
+    Effect.gen(function* () {
+      const root = yield* scratch
+      yield* Effect.promise(() => mkdir(join(root, 'docs'), { recursive: true }))
+      yield* plant(root, { 'fallback.txt': 'fallback content\n' })
+      const token = altToken(['docs', 'fallback.txt'], false)
+      const res = yield* inspect(root, token)
+      assert.isAbove(res.faults.length, 0)
+      assert.strictEqual(res.faults[0]?.code, 'is-directory')
+      assert.notInclude(res.rendered, 'fallback content')
+    }),
+  )
+
+  it.effect('optional elision does not swallow empty-extent faults', () =>
+    Effect.gen(function* () {
+      const root = yield* scratch
+      yield* plant(root, { 'existing.txt': 'line 1\n' })
+      const token = altToken(['existing.txt'], true, emptyExtentMark)
+      const res = yield* inspect(root, `before ${token} after`)
+      assert.isAbove(res.faults.length, 0)
+      assert.strictEqual(res.faults[0]?.code, 'empty-extent')
+      assert.notInclude(res.kinds, 'skip')
+    }),
+  )
+
+  it.effect('verbatim file inline label is preserved verbatim and matches ghost skeleton', () =>
+    Effect.gen(function* () {
+      assert.isDefined(labeledFileBody, 'no labeled file body found')
+      assert.isDefined(labeledFileSample, 'no labeled file sample found')
+      if (labeledFileBody === undefined || labeledFileSample === undefined) return
+      const root = yield* scratch
+      yield* plant(root, { 'path.ts': 'path content\n' })
+      const token = print(labeledFileBody, encode(labeledFileBody.codec, labeledFileSample), program.fragments, {})
+      const expectedLabel = labeledFileBody.label(encode(labeledFileBody.codec, labeledFileSample), '')
+      const res = yield* inspect(root, `read ${token} here`)
+      assert.include(res.rendered, expectedLabel)
+      assert.include(res.skeleton, expectedLabel)
+      assert.strictEqual(res.faults.length, 0)
+    }),
+  )
+
+  it.effect('glob inline label is preserved as pattern and matches ghost skeleton', () =>
+    Effect.gen(function* () {
+      assert.isDefined(globBody, 'no glob body found')
+      if (globBody === undefined) return
+      const globSample = globBody.samples[0]
+      const globPattern = globSample !== undefined ? encode(globBody.codec, globSample) : ''
+      const token = print(globBody, globPattern, program.fragments, {})
+      const expectedLabel = globBody.label(globPattern, '')
+      const root = yield* scratch
+      yield* plant(root, { 'path/a.ts': 'first\n' })
+      const res = yield* inspect(root, `all files ${token} listed`)
+      assert.include(res.rendered, expectedLabel)
+      assert.include(res.skeleton, expectedLabel)
+      assert.strictEqual(res.faults.length, 0)
+    }),
+  )
+
+  it.effect('multi-line standalone collapsing token collapses without leaving blank line', () =>
+    Effect.gen(function* () {
+      assert.isDefined(literalCollapsingBody, 'no literal collapsing body found')
+      assert.notStrictEqual(multiLineLiteralToken, '', 'failed to build multi-line literal token')
+      if (literalCollapsingBody === undefined || multiLineLiteralToken === '') return
+      const root = yield* scratch
+      const res = yield* inspect(root, `before\n${multiLineLiteralToken}\nafter`)
+      assert.strictEqual(res.rendered, 'before\nafter')
+      assert.strictEqual(res.faults.length, 0)
+    }),
+  )
+
+  it.effect('trailing newline is preserved when content precedes it', () =>
+    Effect.gen(function* () {
+      const root = yield* scratch
+      const a = altToken(['missing.txt'], true)
+      const res = yield* inspect(root, `keep\n${a}\n`)
+      assert.strictEqual(res.rendered, 'keep\n')
+      assert.strictEqual(res.faults.length, 0)
+    }),
+  )
+
+  it.effect('blank line before standalone elision is preserved', () =>
+    Effect.gen(function* () {
+      const root = yield* scratch
+      const a = altToken(['missing.txt'], true)
+      const res = yield* inspect(root, `keep\n\n${a}\nnext`)
+      assert.strictEqual(res.rendered, 'keep\n\nnext')
+      assert.strictEqual(res.faults.length, 0)
+    }),
+  )
+
+  it.effect('elided line followed by indented inline elision collapses cleanly', () =>
+    Effect.gen(function* () {
+      const root = yield* scratch
+      const a = altToken(['missing_a.txt'], true)
+      const b = altToken(['missing_b.txt'], true)
+      const res = yield* inspect(root, `${a}\n  indent ${b} rest`)
+      assert.strictEqual(res.rendered, '  indent rest')
+      assert.strictEqual(res.faults.length, 0)
+    }),
+  )
+
+  it.effect('escaped optional alternation renders literally rather than eliding', () =>
+    Effect.gen(function* () {
+      assert.isDefined(alternationBody, 'no alternation body found')
+      const leadFragment = program.fragments.find((f) => f.position === 'lead')
+      assert.isDefined(leadFragment, 'no lead escape fragment found')
+      if (alternationBody === undefined || leadFragment === undefined) return
+      const root = yield* scratch
+      const plain = altToken(['missing.txt'], true)
+      const escaped = altToken(['missing.txt'], true, {
+        [leadFragment.feature]: encode(leadFragment.codec, leadFragment.samples(alternationBody.sigil)[0]),
+      })
+      const res = yield* inspect(root, escaped)
+      assert.strictEqual(res.rendered, plain)
+      assert.strictEqual(res.faults.length, 0)
+    }),
+  )
+
+  it.effect('raw optional alternation elides when missing and interpolates inline when present', () =>
+    Effect.gen(function* () {
+      assert.isDefined(alternationBody, 'no alternation body found')
+      if (alternationBody === undefined) return
+      const root = yield* scratch
+      yield* plant(root, { 'present.txt': 'present content\n' })
+      const rawFragment = program.fragments.find(
+        (f) => f.position === 'prefix' && f.pattern(alternationBody.sigil) === escapeRegex(alternationBody.sigil),
+      )
+      assert.isDefined(rawFragment, 'no raw prefix fragment found')
+      if (rawFragment === undefined) return
+      const rawMark = { [rawFragment.feature]: encode(rawFragment.codec, rawFragment.samples(alternationBody.sigil)[0]) }
+      const missingToken = altToken(['missing.txt'], true, rawMark)
+      const presentToken = altToken(['missing.txt', 'present.txt'], false, rawMark)
+      const missingRes = yield* inspect(root, `before ${missingToken} after`)
+      assert.strictEqual(missingRes.rendered.trim(), 'before after')
+      const presentRes = yield* inspect(root, `intro ${presentToken} outro`)
+      assert.include(presentRes.rendered, 'present content')
+      assert.strictEqual(program.chunks(presentRes.rendered).length, 0)
+    }),
+  )
+
+  it.effect('sliced alternation preserves suffix in rendered prose and ghost skeleton', () =>
+    Effect.gen(function* () {
+      const suffix = Object.values(lineOneSliceMark).join('')
+      assert.notStrictEqual(suffix, '', 'failed to synthesize a single-line slice mark')
+      const root = yield* scratch
+      yield* plant(root, { 'real.txt': 'line 1\nline 2\nline 3\n' })
+      const token = altToken(['missing.txt', 'real.txt'], false, lineOneSliceMark)
+      const res = yield* inspect(root, `see ${token} here`)
+      const expectedLabel = directFileBody?.label('real.txt', suffix) ?? ''
+      assert.include(res.rendered, expectedLabel)
+      assert.include(res.skeleton, expectedLabel)
+      assert.strictEqual(res.faults.length, 0)
+    }),
+  )
+
+  it.effect('whitespace around pipes is supported and malformed forms are rejected', () =>
+    Effect.gen(function* () {
+      assert.isDefined(alternationBody, 'no alternation body found')
+      if (alternationBody === undefined) return
+      const root = yield* scratch
+      yield* plant(root, { 'b.txt': 'content b\n' })
+      const baseToken = altToken(['a.txt', 'b.txt'], true)
+      const baseEncoded = encode(alternationBody.codec, optionalAltSample ?? alternationBody.samples[0])
+      const openChar = baseEncoded[0] ?? ''
+      const closeChar = baseEncoded[baseEncoded.length - 1] ?? ''
+      const twoTarget = altToken(['a.txt', 'b.txt'], false)
+      const sep = twoTarget.slice(twoTarget.indexOf('a.txt') + 'a.txt'.length, twoTarget.indexOf('b.txt'))
+      assert.notStrictEqual(sep, '', 'failed to derive alternation separator')
+      const spaced = baseToken.replace('a.txt', ' a.txt ').replace('b.txt', ' b.txt ').replace(closeChar, ` ${closeChar}`)
+      const res = yield* inspect(root, `before ${spaced} after`)
+      assert.include(res.rendered, 'content b')
+      assert.strictEqual(res.faults.length, 0)
+
+      const malformedCases = [
+        `${openChar}${closeChar}`,
+        `${openChar} ${closeChar}`,
+        ...(sep !== ''
+          ? [
+              `${openChar}${sep}${closeChar}`,
+              baseEncoded.replace(sep, `${sep}${sep}`),
+              `${openChar}a${sep} ${sep}${closeChar}`,
+            ]
+          : []),
+      ]
+      for (const malformed of malformedCases) {
+        assert.isTrue(Exit.isFailure(decode(alternationBody.codec, malformed)), malformed)
+        const token = print(alternationBody, malformed, program.fragments, {})
+        const nodes = yield* recognize(program, token, whole).pipe(within(cwd))
+        assert.isFalse(nodes.some((n) => n.meta.feature === alternationBody.feature), malformed)
+      }
+    }),
+  )
+
+  it.effect('nested optional elision at sliced window boundary does not crash MagicString', () =>
+    Effect.gen(function* () {
+      assert.isDefined(directFileBody, 'no direct file body found')
+      assert.isAbove(Object.keys(firstTwoLinesSliceMark).length, 0, 'failed to synthesize a 1-2 slice mark')
+      const root = yield* scratch
+      const eliding = altToken(['missing.txt'], true)
+      yield* plant(root, {
+        'child.md': `first\n${eliding}\nthird\n`,
+      })
+      const ref =
+        directFileBody !== undefined
+          ? print(directFileBody, 'child.md', program.fragments, firstTwoLinesSliceMark)
+          : ''
+      const res = yield* inspect(root, ref)
+      assert.include(res.rendered, 'first')
+      assert.notInclude(res.rendered, 'third')
+      assert.strictEqual(res.faults.length, 0)
+    }),
+  )
+
+  it.effect('standalone active token followed by EOF eliding token on CRLF does not crash MagicString', () =>
+    Effect.gen(function* () {
+      assert.isDefined(directFileBody, 'no direct file body found')
+      const root = yield* scratch
+      yield* plant(root, { 'existing.txt': 'existing content\n' })
+      const existingToken =
+        directFileBody !== undefined ? print(directFileBody, 'existing.txt', program.fragments, {}) : ''
+      const eliding = altToken(['missing.txt'], true)
+      const res = yield* inspect(root, `${existingToken}\r\n${eliding}`)
+      assert.include(res.rendered, 'existing content')
+      assert.strictEqual(res.faults.length, 0)
+    }),
+  )
+
+  it.effect('multi-line inline elision does not leak internal newlines', () =>
+    Effect.gen(function* () {
+      assert.isDefined(literalCollapsingBody, 'no literal collapsing body found')
+      assert.notStrictEqual(multiLineLiteralToken, '', 'failed to build multi-line literal token')
+      if (literalCollapsingBody === undefined || multiLineLiteralToken === '') return
+      const root = yield* scratch
+      const res = yield* inspect(root, `abc ${multiLineLiteralToken} def`)
+      assert.strictEqual(res.rendered, 'abc def')
+      assert.strictEqual(res.faults.length, 0)
+    }),
+  )
+
+  it.effect('adjacent multi-line collapsing tokens sharing an intermediate line collapse cleanly', () =>
+    Effect.gen(function* () {
+      assert.isDefined(literalCollapsingBody, 'no literal collapsing body found')
+      const t1 = makeMultiLineToken('a\nb')
+      const t2 = makeMultiLineToken('c\nd')
+      assert.notStrictEqual(t1, '', 'failed to build first multi-line token')
+      assert.notStrictEqual(t2, '', 'failed to build second multi-line token')
+      if (t1 === '' || t2 === '') return
+      const root = yield* scratch
+      const res = yield* inspect(root, `foo ${t1} ${t2} bar`)
+      assert.strictEqual(res.rendered, 'foo bar')
+      assert.strictEqual(res.faults.length, 0)
+    }),
+  )
+
+  it.effect('multi-line collapsing token ending at EOF on CRLF does not crash MagicString', () =>
+    Effect.gen(function* () {
+      assert.isDefined(literalCollapsingBody, 'no literal collapsing body found')
+      const t = makeMultiLineToken('a\r\nb')
+      assert.notStrictEqual(t, '', 'failed to build CRLF multi-line token')
+      if (t === '') return
+      const root = yield* scratch
+      const res = yield* inspect(root, `foo ${t}`)
+      assert.strictEqual(res.rendered, 'foo')
+      assert.strictEqual(res.faults.length, 0)
+    }),
+  )
+
+  it.effect('inline elision before CRLF strips trailing spaces cleanly', () =>
+    Effect.gen(function* () {
+      const root = yield* scratch
+      const eliding = altToken(['missing.txt'], true)
+      const res = yield* inspect(root, `foo ${eliding} \r\nbar`)
+      assert.strictEqual(res.rendered, 'foo\r\nbar')
+      assert.strictEqual(res.faults.length, 0)
+    }),
+  )
+
+  it.effect('multi-line inline elision followed by an active inline token hoists cleanly in render and ghost', () =>
+    Effect.gen(function* () {
+      assert.isDefined(literalCollapsingBody, 'no literal collapsing body found')
+      assert.isDefined(directFileBody, 'no direct file body found')
+      const t = makeMultiLineToken('a\nb')
+      assert.notStrictEqual(t, '', 'failed to build multi-line token')
+      if (t === '' || directFileBody === undefined) return
+      const root = yield* scratch
+      yield* plant(root, { 'other.txt': 'other content\n' })
+      const active = print(directFileBody, 'other.txt', program.fragments, {})
+      const expectedLabel = directFileBody.label('other.txt', '')
+      const res = yield* inspect(root, `foo ${t} ${active}`)
+      assert.include(res.rendered, 'other content')
+      assert.include(res.rendered, `foo ${expectedLabel}`)
+      assert.include(res.skeleton, `foo ${expectedLabel}`)
+      assert.strictEqual(res.faults.length, 0)
+    }),
+  )
+
+  it.effect('malformed percent encoding and invalid file URI fail with invalid-uri fault', () =>
+    Effect.gen(function* () {
+      assert.isDefined(labeledFileBody, 'no labeled file body found')
+      assert.isDefined(labeledFileSample, 'no labeled file sample found')
+      const root = yield* scratch
+      if (labeledFileBody !== undefined && typeof labeledFileSample === 'object' && labeledFileSample !== null) {
+        const malformedAst = cloneWith(labeledFileSample, { ...labeledFileSample, target: '%zz' })
+        const malformedLink = print(labeledFileBody, encode(labeledFileBody.codec, malformedAst), program.fragments, {})
+        const linkRes = yield* inspect(root, malformedLink)
+        assert.isAbove(linkRes.faults.length, 0)
+        assert.strictEqual(linkRes.faults[0]?.code, 'invalid-uri')
+      }
+      const uriScanner = program.scanners.find((s) => !s.tentative)
+      assert.isDefined(uriScanner, 'no non-tentative URI scanner found')
+      const uriSample = uriScanner?.samples[0]
+      if (uriScanner !== undefined && typeof uriSample === 'object' && uriSample !== null) {
+        const malformedUri = encode(uriScanner.codec, cloneWith(uriSample, { ...uriSample, path: '/%zz', fragment: '' }))
+        const uriRes = yield* inspect(root, malformedUri)
+        assert.isAbove(uriRes.faults.length, 0)
+        assert.strictEqual(uriRes.faults[0]?.code, 'invalid-uri')
+      }
+    }),
+  )
+})
+
 describe('expansion over a scratch project', () => {
   const lines = Arbitrary.array(
     Arbitrary.all([
@@ -625,7 +1216,7 @@ describe('expansion over a scratch project', () => {
         }),
       ),
     ),
-    (rows) => disjoint(rows.flatMap(([, sample]) => pathsIn(sample))),
+    (rows) => rows.every(([, sample]) => sandboxed(sample)) && disjoint(rows.flatMap(([, sample]) => pathsIn(sample))),
   )
 
   type DocumentRow = (typeof documents) extends Arbitrary.Arbitrary<ReadonlyArray<infer Item>> ? Item : never
@@ -637,7 +1228,7 @@ describe('expansion over a scratch project', () => {
     ),
     (s) => {
       const paths = pathsIn(s)
-      return paths.length > 0 && paths.every(isProseSource)
+      return sandboxed(s) && paths.length > 0 && paths.every(isProseSource)
     },
   )
   const nestedDocuments = Arbitrary.filter(
@@ -818,7 +1409,7 @@ describe('expansion over a scratch project', () => {
           for (const expanded of [...onLine].toReversed()) {
             const relStart = expanded.node.meta.span.start - from
             const relEnd = expanded.node.meta.span.end - from
-            expected = `${expected.slice(0, relStart)}${expanded.node.meta.label}${expected.slice(relEnd)}`
+            expected = `${expected.slice(0, relStart)}${program.label(expanded.node, expanded.branches)}${expected.slice(relEnd)}`
           }
           return skeleton.includes(expected)
         })

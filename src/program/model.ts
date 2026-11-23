@@ -195,7 +195,7 @@ export class Outcome extends Data.Class<{
 }
 
 export class Signal extends Data.Class<{
-  readonly kind: 'begin' | 'open' | 'close' | 'fault' | 'write' | 'end'
+  readonly kind: 'begin' | 'open' | 'close' | 'skip' | 'fault' | 'write' | 'end'
   readonly id: string
   readonly parent: string
   readonly label: string

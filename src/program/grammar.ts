@@ -135,6 +135,15 @@ export const print = (
   return `${piece('lead')}${body.sigil}${piece('prefix')}${bodyText}${piece('suffix')}`
 }
 
+export const suffixOf = (
+  fragments: ReadonlyArray<Fragment>,
+  body: Body,
+  marks: Readonly<Record<string, string>>,
+): string =>
+  ordered(fragments, body, 'suffix')
+    .map((fragment) => marks[fragment.feature] ?? '')
+    .join('')
+
 export const lineFragment = (fragment: string): mr.MIR | undefined => {
   const match = /^L(\d+)(?:-L?(\d+))?$/.exec(fragment)
   if (match === null) return undefined

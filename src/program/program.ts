@@ -10,6 +10,7 @@ import { Ahead } from '../kernel/index.ts'
 import {
   Attestation,
   Body,
+  Branch,
   Chunk,
   Expansion,
   Fault,
@@ -39,6 +40,11 @@ export class Program {
   declare attest: (text: string) => Effect.Effect<ReadonlyArray<Attestation>>
   declare literal: (node: Ahead.Annotated<Meta, unknown>) => Replacement | undefined
   declare interpret: (node: Ahead.Annotated<Meta, unknown>) => Effect.Effect<ReadonlyArray<Source>, Fault>
+  declare recover: (
+    node: Ahead.Annotated<Meta, unknown>,
+    fault: Fault,
+  ) => Effect.Effect<Replacement | undefined>
+  declare label: (node: Ahead.Annotated<Meta, unknown>, branches: ReadonlyArray<Branch>) => string
   declare extent: (node: Ahead.Annotated<Meta, unknown>, total: number) => mr.MIR
   declare enveloping: ReadonlyArray<(node: Ahead.Annotated<Meta, unknown>) => 'yes' | 'no' | 'abstain'>
   declare recursion: ReadonlyArray<
@@ -116,6 +122,8 @@ export const base = (): Program =>
     attest: () => Effect.succeed([]),
     literal: () => undefined,
     interpret: (node) => missing('an interpreter')(node.meta.text),
+    recover: () => Effect.succeed(undefined),
+    label: (node) => node.meta.label,
     extent: () => [[1, Infinity]],
     enveloping: [],
     recursion: [],

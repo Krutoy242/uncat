@@ -17,7 +17,6 @@ import {
   Fault,
   Meta,
   Occurrence,
-  Replacement,
   Signal,
   Source,
   Span,
@@ -254,10 +253,25 @@ const expandNode = Effect.fnUntraced(function* (
     tentative ? Effect.provideService(Tentative, true) : (effect) => effect,
     Effect.flatMap((sources) => Effect.forEach(sources, settleBranch, { concurrency: 'unbounded' })),
     Effect.map((branches) => ({ branches, fault: undefined })),
-    Effect.catchCause((cause) => Effect.succeed({ branches: [], fault: asFault(cause) })),
+    Effect.catchCause((cause) =>
+      Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed({ branches: [], fault: asFault(cause) }),
+    ),
   )
   if (outcome.fault !== undefined) {
     if (tentative) return settle({ fault: outcome.fault })
+    const replacement = yield* program.recover(node, outcome.fault)
+    if (replacement !== undefined) {
+      yield* signal(program, {
+        kind: 'skip',
+        id,
+        parent: frame.correlationId,
+        label,
+        depth: frame.depth,
+        bytes: 0,
+        detail: '',
+      })
+      return settle({ literal: replacement })
+    }
     const fault = yield* program.diagnose(outcome.fault)
     yield* signal(program, {
       kind: 'fault',
@@ -276,7 +290,7 @@ const expandNode = Effect.fnUntraced(function* (
     kind: 'close',
     id,
     parent: frame.correlationId,
-    label,
+    label: program.label(node, branches),
     depth: frame.depth,
     bytes,
     detail: '',
@@ -330,21 +344,140 @@ const replace = (code: MagicString, start: number, end: number, text: string): v
   else code.update(start, end, text)
 }
 
-export const collapse = (code: MagicString, lines: Lines, expanded: Expanded, replacement: Replacement): void => {
-  const { span, placement } = expanded.node.meta
+const contentEnd = (lines: Lines, line: number): number => {
+  const start = lines.start(line)
+  const end = lines.end(line)
+  return end > start && lines.text[end - 1] === '\r' ? end - 1 : end
+}
+
+export const collapseAll = (
+  code: MagicString,
+  lines: Lines,
+  nodes: ReadonlyArray<Expanded>,
+  window: mr.MIR = whole,
+): ((offset: number) => number) => {
   const text = lines.text
-  if (!replacement.collapse) return replace(code, span.start, span.end, replacement.text)
-  if (placement === 'standalone' && replacement.text === '') {
-    const from = lines.start(lines.lineOf(span.start))
-    const to = lines.end(lines.lineOf(span.end - 1))
-    if (to < text.length) return replace(code, from, to + 1, '')
-    return replace(code, from > 0 ? from - 1 : from, to, '')
+  const eliding: Array<Expanded> = []
+  for (const expanded of nodes) {
+    const replacement = expanded.literal
+    if (replacement === undefined) continue
+    const { span } = expanded.node.meta
+    if (!replacement.collapse || replacement.text !== '') {
+      replace(code, span.start, span.end, replacement.text)
+      continue
+    }
+    eliding.push(expanded)
   }
-  let start = span.start
-  let end = span.end
-  while (end < text.length && (text[end] === ' ' || text[end] === '\t')) end++
-  if (end === span.end) while (start > 0 && (text[start - 1] === ' ' || text[start - 1] === '\t')) start--
-  replace(code, start, end, replacement.text)
+  const touchedByLine = new Map<number, Array<readonly [number, number]>>()
+  const lineHasOtherText = (line: number, spans: ReadonlyArray<readonly [number, number]>): boolean => {
+    const base = lines.start(line)
+    let remaining = text.slice(base, contentEnd(lines, line))
+    for (const [s, e] of spans.toSorted((a, b) => b[0] - a[0])) {
+      remaining = remaining.slice(0, s - base) + remaining.slice(e - base)
+    }
+    return remaining.trim() !== ''
+  }
+  for (const expanded of eliding) {
+    const { start, end } = expanded.node.meta.span
+    const first = lines.lineOf(start)
+    const last = lines.lineOf(end - 1)
+    for (let line = first; line <= last; line++) {
+      const sliceStart = line === first ? start : lines.start(line)
+      const sliceEnd = line === last ? end : lines.end(line)
+      touchedByLine.set(line, [...(touchedByLine.get(line) ?? []), [sliceStart, sliceEnd] as const])
+    }
+  }
+  const elidedLines = new Set<number>()
+  for (const [line, spans] of touchedByLine) {
+    if (!lineHasOtherText(line, spans)) elidedLines.add(line)
+  }
+  const rawSpans = eliding.map((e) => e.node.meta.span).toSorted((a, b) => a.start - b.start)
+  const compositeSpans: Array<{ start: number; end: number }> = []
+  for (const span of rawSpans) {
+    const prev = compositeSpans[compositeSpans.length - 1]
+    if (prev !== undefined) {
+      const prevLine = lines.lineOf(prev.end - 1)
+      const nextLine = lines.lineOf(span.start)
+      if (
+        prevLine === nextLine &&
+        elidedLines.has(prevLine) &&
+        /^[ \t]*$/.test(text.slice(prev.end, span.start))
+      ) {
+        compositeSpans[compositeSpans.length - 1] = { start: prev.start, end: Math.max(prev.end, span.end) }
+        continue
+      }
+    }
+    compositeSpans.push({ start: span.start, end: span.end })
+  }
+  const inlineSpans: Array<readonly [number, number]> = []
+  for (const { start, end } of compositeSpans) {
+    const first = lines.lineOf(start)
+    const last = lines.lineOf(end - 1)
+    if (!elidedLines.has(first) && !elidedLines.has(last)) {
+      for (let line = first + 1; line < last; line++) elidedLines.delete(line)
+      inlineSpans.push([start, end])
+    } else if (!elidedLines.has(first)) {
+      inlineSpans.push([start, contentEnd(lines, first)])
+    } else if (!elidedLines.has(last)) {
+      inlineSpans.push([lines.start(last), end])
+    }
+  }
+  const windowRanges: ReadonlyArray<readonly [number, number]> = lines.covers(window)
+    ? [[1, lines.count]]
+    : lines.clip(window)
+  for (const [winFrom, winTo] of windowRanges) {
+    const winCharStart = lines.start(winFrom)
+    const winCharEnd = lines.covers(window) ? text.length : lines.end(winTo)
+    const inWindow = [...elidedLines].filter((line) => line >= winFrom && line <= winTo)
+    for (const [firstLine, lastLine] of mr.normalize(inWindow.map((line) => [line, line] as const))) {
+      let from = lines.start(firstLine)
+      const to = lines.end(lastLine)
+      if (to < winCharEnd) {
+        code.remove(from, to + 1)
+      } else if (from > winCharStart) {
+        if (text[from - 1] === '\n') {
+          from--
+          if (from > winCharStart && text[from - 1] === '\r') from--
+        }
+        if (from < to) code.remove(from, to)
+      } else if (from < to) {
+        code.remove(from, to)
+      }
+    }
+  }
+  const glued: Array<readonly [number, number]> = []
+  for (const [s, e] of inlineSpans.toSorted((a, b) => a[0] - b[0])) {
+    const prev = glued[glued.length - 1]
+    if (prev !== undefined && /^[ \t]*$/.test(text.slice(prev[1], s))) {
+      glued[glued.length - 1] = [prev[0], Math.max(prev[1], e)]
+    } else {
+      glued.push([s, e])
+    }
+  }
+  const joinedTo = new Map<number, number>()
+  for (const [origStart, origEnd] of glued) {
+    const first = lines.lineOf(origStart)
+    const last = lines.lineOf(origEnd - 1)
+    const lineStart = lines.start(first)
+    const lineEnd = contentEnd(lines, last)
+    let start = origStart
+    let end = origEnd
+    while (end < lineEnd && (text[end] === ' ' || text[end] === '\t')) end++
+    if (end === origEnd || end === lineEnd) {
+      while (start > lineStart && (text[start - 1] === ' ' || text[start - 1] === '\t')) start--
+    }
+    if (start < end) {
+      code.remove(start, end)
+      if (last > first) {
+        const root = joinedTo.get(first) ?? first
+        for (let line = first + 1; line <= last; line++) joinedTo.set(line, root)
+      }
+    }
+  }
+  return (offset: number): number => {
+    const line = lines.lineOf(offset)
+    return lines.start(joinedTo.get(line) ?? line)
+  }
 }
 
 const windowed = (code: MagicString, lines: Lines, window: mr.MIR): string => {
@@ -442,14 +575,13 @@ export const render = (
     return Effect.gen(function* () {
       const lines = new Lines(expansion.text)
       const code = new MagicString(expansion.text)
+      const lineStartOf = collapseAll(code, lines, expansion.nodes, expansion.window)
       const detached: Array<string> = []
       for (const expanded of expansion.nodes) {
-        const { span, placement, label } = expanded.node.meta
-        if (expanded.literal !== undefined) {
-          collapse(code, lines, expanded, expanded.literal)
-          continue
-        }
+        const { span, placement } = expanded.node.meta
+        if (expanded.literal !== undefined) continue
         if (expanded.fault !== undefined) continue
+        const label = program.label(expanded.node, expanded.branches)
         if (!expanded.enveloped) {
           const parts = yield* Effect.forEach(expanded.branches, (branch) => interpolate(branch, mode))
           replace(code, span.start, span.end, parts.map((part) => part.text).join('\n'))
@@ -465,12 +597,12 @@ export const render = (
           replace(
             code,
             lines.start(lines.lineOf(span.start)),
-            lines.end(lines.lineOf(span.end - 1)),
+            contentEnd(lines, lines.lineOf(span.end - 1)),
             blocks.map((item) => item.text).join('\n\n'),
           )
         } else {
           replace(code, span.start, span.end, label)
-          if (fresh.length > 0) code.appendRight(lines.start(lines.lineOf(span.start)), `${fresh.join('\n\n')}\n\n`)
+          if (fresh.length > 0) code.appendRight(lineStartOf(span.start), `${fresh.join('\n\n')}\n\n`)
         }
       }
       return new Rendered({ text: windowed(code, lines, expansion.window), detached })
