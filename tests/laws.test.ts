@@ -2105,6 +2105,116 @@ describe('shell command grammar and backtick resilience', () => {
       }),
     ),
   )
+
+  it.live('timed out shell commands preserve partial output and clean up process trees', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(shellBody, 'no shell body found')
+        if (shellBody === undefined) return
+        const sample = shellBody.samples[0]
+        assert.isTrue(Predicate.isObject(sample), 'no shell sample found')
+        if (!Predicate.isObject(sample)) return
+        const timeoutKey = program.settings.find((s) => s.kind === 'value' && s.fallback === 30_000)?.key
+        assert.isDefined(timeoutKey, 'no timeout setting found')
+        if (timeoutKey === undefined) return
+        const workdirKey = program.settings.find((s) => s.kind === 'value' && s.fallback === '')?.key
+        assert.isDefined(workdirKey, 'no workdir setting found')
+        if (workdirKey === undefined) return
+
+        const command =
+          'node -e "const { spawn } = require(\'node:child_process\'); const os = require(\'node:os\'); process.stdout.write(\'partial_out\\n\'); process.stderr.write(\'partial_err\\n\'); spawn(process.execPath, [\'-e\', \'setTimeout(()=>{}, 10000)\'], { stdio: \'inherit\', cwd: os.tmpdir() }); setTimeout(()=>{}, 10000);"'
+        const ast = cloneWith(sample, { command })
+        const token = print(shellBody, encode(shellBody.codec, ast), program.fragments, {})
+
+        const startTime = Date.now()
+        const outcome = yield* execute(
+          program,
+          new Request({
+            input: undefined,
+            output: undefined,
+            text: token,
+            settings: { [workdirKey]: root, [timeoutKey]: 500, ...shellSettings },
+            present: false,
+          }),
+        )
+        const elapsed = Date.now() - startTime
+
+        assert.isBelow(elapsed, 5000, 'command did not terminate promptly; process tree may have leaked pipes')
+        assert.include(outcome.text, token, 'timed-out token must remain unexpanded in text')
+        assert.strictEqual(outcome.report.diagnostics.length, 1, 'must emit exactly one diagnostic')
+        const diag = outcome.report.diagnostics[0]
+        assert.isDefined(diag)
+        if (diag === undefined) return
+        assert.strictEqual(diag.code, 'timeout')
+        assert.isDefined(diag.details, 'diagnostic must have details')
+        const details = diag.details
+        assert.isDefined(details)
+        if (details === undefined) return
+        assert.isString(details['stdout'])
+        assert.isString(details['stderr'])
+        assert.strictEqual(details['stdout'], 'partial_out')
+        assert.strictEqual(details['stderr'], 'partial_err')
+        assert.notInclude(String(details['stdout']), '\r', 'stdout must normalize CRLF')
+        assert.notInclude(String(details['stdout']), '\u001e', 'stdout must strip internal mark')
+      }),
+    ),
+  )
+
+  it.live('commands terminated without timeout trigger are not classified as timeout', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(shellBody, 'no shell body found')
+        if (shellBody === undefined) return
+        const sample = shellBody.samples[0]
+        assert.isTrue(Predicate.isObject(sample), 'no shell sample found')
+        if (!Predicate.isObject(sample)) return
+        const workdirKey = program.settings.find((s) => s.kind === 'value' && s.fallback === '')?.key
+        assert.isDefined(workdirKey, 'no workdir setting found')
+        if (workdirKey === undefined) return
+
+        if (platform === 'win32') {
+          // On Windows, child processes terminated by external signals exit with numeric exit codes rather than signal codes
+          const command = 'node -e "process.exit(7)"'
+          const ast = cloneWith(sample, { command })
+          const token = print(shellBody, encode(shellBody.codec, ast), program.fragments, {})
+          const outcome = yield* execute(
+            program,
+            new Request({
+              input: undefined,
+              output: undefined,
+              text: token,
+              settings: { [workdirKey]: root, ...shellSettings },
+              present: false,
+            }),
+          )
+          assert.isFalse(
+            outcome.report.diagnostics.some((diag) => diag.code === 'timeout'),
+            'non-zero exit must not be classified as timeout',
+          )
+          assert.include(envelopeOf(outcome.text).head, 'exit="7"')
+          return
+        }
+
+        const command = 'kill -TERM $$'
+        const ast = cloneWith(sample, { command })
+        const token = print(shellBody, encode(shellBody.codec, ast), program.fragments, {})
+        const outcome = yield* execute(
+          program,
+          new Request({
+            input: undefined,
+            output: undefined,
+            text: token,
+            settings: { [workdirKey]: root, ...shellSettings },
+            present: false,
+          }),
+        )
+        assert.isAbove(outcome.report.diagnostics.length, 0)
+        assert.strictEqual(outcome.report.diagnostics[0]?.code, 'spawn')
+      }),
+    ),
+  )
 })
 
 describe('envelope tag parsing and non-standalone closer resilience', () => {

@@ -140,6 +140,7 @@ export class Fault extends Data.Error<{
   readonly message: string
   readonly subject: string
   readonly hint: string
+  readonly details?: Readonly<Record<string, unknown>>
 }> {
   readonly _tag = 'Fault' as const
 }
@@ -162,6 +163,7 @@ export class Diagnostic extends Data.Class<{
   readonly subject: string
   readonly hint: string
   readonly depth: number
+  readonly details?: Readonly<Record<string, unknown>>
 }> {}
 
 export class OutputFile extends Data.Class<{

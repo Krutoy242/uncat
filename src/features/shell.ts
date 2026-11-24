@@ -4,11 +4,12 @@
  * while also lending subprocess execution to features that need to call out
  * to the operating system.
  */
+import { execFileSync } from 'node:child_process'
 import { constants } from 'node:fs'
 import { access, stat } from 'node:fs/promises'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { platform } from 'node:process'
-import { Context, Effect, Layer, Schema, SchemaGetter } from 'effect'
+import { Context, Effect, Layer, Predicate, Schema, SchemaGetter } from 'effect'
 import spawn, { SubprocessError } from 'nano-spawn'
 import { Ambient } from '../kernel/index.ts'
 import { maxBacktickRun } from '../program/grammar.ts'
@@ -246,37 +247,90 @@ const settle = (stdout: string, stderr: string, exitCode: number, durationMs: nu
   })
 }
 
+const killTree = (pid: number): void => {
+  if (pid <= 0) return
+  if (platform === 'win32') {
+    try {
+      execFileSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
+    } catch {
+      // process already exited
+    }
+    return
+  }
+  try {
+    process.kill(-pid, 'SIGKILL')
+  } catch {
+    // process group already exited
+  }
+}
+
 class ShellPort extends Context.Service<ShellPort>()('uncat/shell/ShellPort', {
   make: Effect.sync(() => ({
     run: (command: string, cwd: string, ms: number): Effect.Effect<Spawned, Fault> =>
       Effect.tryPromise({
-        try: async () => {
+        try: async (effectSignal) => {
           const backend = await resolveShell()
           const [file, args] = invocation(backend, command)
+          const controller = new AbortController()
+          let timedOut = false
+          let pid: number | undefined
+          const timer = setTimeout(() => {
+            timedOut = true
+            if (pid !== undefined && pid > 0) killTree(pid)
+            controller.abort()
+          }, ms)
+          const onInterrupt = (): void => {
+            if (pid !== undefined && pid > 0) killTree(pid)
+            controller.abort()
+          }
+          if (effectSignal.aborted) {
+            onInterrupt()
+          } else {
+            effectSignal.addEventListener('abort', onInterrupt, { once: true })
+          }
           try {
-            const result = await spawn(file, args, {
+            const subprocess = spawn(file, args, {
               cwd,
-              timeout: ms,
+              signal: controller.signal,
+              detached: platform !== 'win32',
               ...(platform === 'win32' && backend.kind === 'cmd' ? { windowsVerbatimArguments: true } : {}),
             })
+            void subprocess.nodeChildProcess.then(
+              (child) => {
+                pid = child.pid
+                if (controller.signal.aborted && pid !== undefined && pid > 0) killTree(pid)
+              },
+              () => {},
+            )
+            const result = await subprocess
             return settle(result.stdout, result.stderr, 0, result.durationMs, cwd)
           } catch (error) {
-            if (error instanceof SubprocessError && error.exitCode !== undefined) {
+            if (!timedOut && error instanceof SubprocessError && error.exitCode !== undefined) {
               return settle(error.stdout, error.stderr, error.exitCode, error.durationMs, cwd)
             }
-            throw error
+            throw { cause: error, timedOut }
+          } finally {
+            clearTimeout(timer)
+            effectSignal.removeEventListener('abort', onInterrupt)
           }
         },
-        catch: (cause) =>
-          new Fault({
-            code: cause instanceof SubprocessError && cause.signalName !== undefined ? 'timeout' : 'spawn',
+        catch: (thrown) => {
+          const timedOut = Predicate.isObject(thrown) && 'timedOut' in thrown && thrown.timedOut === true
+          const cause = Predicate.isObject(thrown) && 'cause' in thrown ? thrown.cause : thrown
+          const partial =
+            timedOut && cause instanceof SubprocessError
+              ? settle(cause.stdout, cause.stderr, 124, cause.durationMs, cwd)
+              : undefined
+          return new Fault({
+            code: timedOut ? 'timeout' : 'spawn',
             message: `\`${command}\` failed: ${cause instanceof Error ? (cause.message.split('\n')[0] ?? '') : String(cause)}`,
             subject: command,
-            hint:
-              cause instanceof SubprocessError && cause.signalName !== undefined
-                ? `raise --timeout above ${ms}`
-                : 'check that the command exists',
-          }),
+            hint: timedOut ? `raise --timeout above ${ms}` : 'check that the command exists',
+            ...(partial === undefined
+              ? {}
+              : { details: { stdout: partial.stdout, stderr: partial.stderr, durationMs: partial.durationMs } }),
+          })
+        },
       }),
   })),
 }) {

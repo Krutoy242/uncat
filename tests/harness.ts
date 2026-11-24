@@ -45,7 +45,7 @@ export const expandText = (text: string): Effect.Effect<string> =>
 
 export const scratch: Effect.Effect<string, never, Scope.Scope> = Effect.acquireRelease(
   Effect.promise(async () => realpath(await mkdtemp(join(tmpdir(), 'uncat-laws-')))),
-  (directory) => Effect.promise(() => rm(directory, { recursive: true, force: true })),
+  (directory) => Effect.promise(() => rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })),
 )
 
 export const plant = (root: string, files: Readonly<Record<string, string>>): Effect.Effect<void> =>
