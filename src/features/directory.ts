@@ -3,17 +3,18 @@
  * indented tree of its non-ignored entries, giving an agent the shape of a
  * project without dumping the contents of every file it contains.
  */
+import { stat } from 'node:fs/promises'
 import { relative, sep } from 'node:path'
-import { Effect, Schema, SchemaGetter } from 'effect'
+import { Context, Effect, Layer, Schema, SchemaGetter } from 'effect'
 import { Ambient } from '../kernel/index.ts'
 import { Body, Fault, Source, identityOf, quoted, WalkOptions } from '../program/model.ts'
-import { Feature, defineFeature, owns, whole } from '../program/program.ts'
+import { Feature, Program, defineFeature, owns, requirePort, whole } from '../program/program.ts'
 
 const NAME = 'directory'
 
-const BODY = String.raw`(?:[A-Za-z]:(?=[\\/]))?(?:[\p{L}\p{N}_~+%@-]|\.(?=$|[\p{L}\p{N}_~+%@./-])|/(?=[\p{L}\p{N}_~+%@.-]))+`
+const BODY = String.raw`(?:[A-Za-z]:(?=[\\/]))?(?:[\p{L}\p{N}_~+%@-]|\.(?=$|[\p{L}\p{N}_~+%@.\\/-])|[/\\](?=[\p{L}\p{N}_~+%@.-]))+`
 
-const PATTERN = String.raw`(?:${BODY}|[A-Za-z]:)?/(?![\p{L}\p{N}_~+%@/-]|\.(?=[\p{L}\p{N}_~+%@./-]))`
+const PATTERN = String.raw`(?:(?:${BODY}|[A-Za-z]:)[/\\]|/)(?![\p{L}\p{N}_~+%@\\/-]|\.(?=[\p{L}\p{N}_~+%@.\\/-]))`
 
 const LIMIT = 2_000
 
@@ -79,19 +80,94 @@ class Tree {
   }
 }
 
-const display = (root: string, located: string, written: string): string => {
-  if (/^[A-Za-z]:/.test(written) || written.startsWith('/')) return `${located.split(sep).join('/').replace(/\/+$/, '')}/`
-  const raw = relative(root, located).split(sep).join('/')
-  if (raw === '' || raw === '.') return './'
-  if (raw === '..' || raw.startsWith('../')) return `${raw}/`
-  return `${raw}/`
+const display = (root: string, located: string): string => {
+  const raw = relative(root, located).split(sep).join('/').replace(/\/+$/, '')
+  return raw === '' || raw === '.' ? './' : `${raw}/`
 }
+
+class DirectoryPort extends Context.Service<DirectoryPort>()('uncat/directory/DirectoryPort', {
+  make: Effect.sync(() => ({
+    isDirectory: (located: string, target: string, subject: string): Effect.Effect<boolean, Fault> =>
+      Effect.tryPromise({
+        try: async () => (await stat(located)).isDirectory(),
+        catch: (cause) =>
+          new Fault({ code: 'unreadable', message: `cannot stat ${target}`, subject, hint: String(cause) }),
+      }),
+  })),
+}) {
+  static readonly layer: Layer.Layer<DirectoryPort> = Layer.unwrap(
+    Effect.sync(() => Layer.effect(DirectoryPort, DirectoryPort.make)),
+  )
+}
+
+const openDirectory = (self: Program, rawPath: string): Effect.Effect<Source, Fault> =>
+  Effect.gen(function* () {
+    const frame = yield* Ambient.Current
+    const port = yield* requirePort(DirectoryPort)
+    const cleanPath = rawPath.replace(/[\\/]+$/, '').replaceAll('\\', '/')
+    const target = cleanPath === '' ? '/' : /^[A-Za-z]:$/.test(cleanPath) ? `${cleanPath}/` : cleanPath
+    const located = yield* self.locate(target)
+    if (located === undefined) {
+      return yield* new Fault({
+        code: 'not-found',
+        message: `cannot find ${target}`,
+        subject: cleanPath,
+        hint: '',
+      })
+    }
+    if (!(yield* port.isDirectory(located, target, cleanPath))) {
+      return yield* new Fault({
+        code: 'not-directory',
+        message: `${target} is not a directory`,
+        subject: cleanPath,
+        hint: 'drop the trailing slash to read it as a file',
+      })
+    }
+    const deep = yield* self.walk('**/*', located, options(250, 1_000, LIMIT))
+    const tree = new Tree()
+    let footer = ''
+    if (deep.truncated && (deep.files.length > 0 || deep.directories.length > 0)) {
+      for (const dir of deep.directories) {
+        const rel = relative(located, dir).split(sep)
+        if (rel[0] !== undefined && rel[0] !== '' && !rel[0].startsWith('..')) tree.addFolder([rel[0]])
+      }
+      const roots = deep.files
+        .map((file) => relative(located, file).split(sep))
+        .filter((parts) => parts[0] !== undefined && !parts[0].startsWith('..'))
+      for (const parts of roots.slice(0, LIMIT)) tree.add(parts)
+      footer = '… directory too large for a recursive tree (top level shown)'
+    } else if (deep.truncated) {
+      const shallow = yield* self.walk('**/*', located, options(1, 250))
+      for (const dir of shallow.directories) {
+        const rel = relative(located, dir).split(sep)
+        if (rel[0] !== undefined && rel[0] !== '' && !rel[0].startsWith('..')) tree.addFolder([rel[0]])
+      }
+      for (const file of shallow.files) tree.add(relative(located, file).split(sep))
+      footer = '… directory too large for a recursive tree (top level shown)'
+    } else {
+      for (const file of deep.files.slice(0, LIMIT)) tree.add(relative(located, file).split(sep))
+      if (deep.files.length > LIMIT) footer = `… ${deep.files.length - LIMIT} more`
+    }
+    const shown = display(frame.root, located)
+    const renderDepth = footer === '' ? Number.MAX_SAFE_INTEGER : 1
+    return new Source({
+      tag: 'dir',
+      attrs: [['path', shown]],
+      identity: identityOf('dir', located),
+      label: cleanPath === '' ? '/' : `${cleanPath}/`,
+      scope: located,
+      kind: 'tree',
+      text: [shown, ...tree.lines('', renderDepth), ...[footer].filter((line) => line !== '')].join('\n'),
+      extent: whole,
+    })
+  })
 
 export const feature: Feature = defineFeature({
   name: NAME,
   requires: ['glob'],
   syntaxCodec,
   refine: (self, base) => ({
+    layers: [...base.layers, DirectoryPort.layer],
     bodies: [
       ...base.bodies,
       new Body({
@@ -106,62 +182,11 @@ export const feature: Feature = defineFeature({
         samples: [new DirectoryToken({ path: 'path' })],
       }),
     ],
+    openDir: (path) => openDirectory(self, path),
     interpret: (node) => {
       const token = node.payload
       return owns(NAME)(node) && Schema.is(DirectoryToken)(token)
-        ? Effect.gen(function* () {
-            const frame = yield* Ambient.Current
-            const { path } = token
-            const target = path === '' ? '/' : /^[A-Za-z]:$/.test(path) ? `${path}/` : path
-            const located = yield* self.locate(target)
-            if (located === undefined) {
-              return yield* new Fault({
-                code: 'not-found',
-                message: `cannot find ${target}`,
-                subject: path,
-                hint: '',
-              })
-            }
-            const deep = yield* self.walk('**/*', located, options(250, 1_000, LIMIT))
-            const tree = new Tree()
-            let footer = ''
-            if (deep.truncated && (deep.files.length > 0 || deep.directories.length > 0)) {
-              for (const dir of deep.directories) {
-                const rel = relative(located, dir).split(sep)
-                if (rel[0] !== undefined && rel[0] !== '' && !rel[0].startsWith('..')) tree.addFolder([rel[0]])
-              }
-              const roots = deep.files
-                .map((file) => relative(located, file).split(sep))
-                .filter((parts) => parts[0] !== undefined && !parts[0].startsWith('..'))
-              for (const parts of roots.slice(0, LIMIT)) tree.add(parts)
-              footer = '… directory too large for a recursive tree (top level shown)'
-            } else if (deep.truncated) {
-              const shallow = yield* self.walk('**/*', located, options(1, 250))
-              for (const dir of shallow.directories) {
-                const rel = relative(located, dir).split(sep)
-                if (rel[0] !== undefined && rel[0] !== '' && !rel[0].startsWith('..')) tree.addFolder([rel[0]])
-              }
-              for (const file of shallow.files) tree.add(relative(located, file).split(sep))
-              footer = '… directory too large for a recursive tree (top level shown)'
-            } else {
-              for (const file of deep.files.slice(0, LIMIT)) tree.add(relative(located, file).split(sep))
-              if (deep.files.length > LIMIT) footer = `… ${deep.files.length - LIMIT} more`
-            }
-            const shown = display(frame.root, located, `${path}/`)
-            const renderDepth = footer === '' ? Number.MAX_SAFE_INTEGER : 1
-            return [
-              new Source({
-                tag: 'dir',
-                attrs: [['path', shown]],
-                identity: identityOf('dir', located),
-                label: path === '' ? '/' : `${path}/`,
-                scope: located,
-                kind: 'tree',
-                text: [shown, ...tree.lines('', renderDepth), ...[footer].filter((line) => line !== '')].join('\n'),
-                extent: whole,
-              }),
-            ]
-          })
+        ? Effect.map(openDirectory(self, `${token.path}/`), (source) => [source])
         : base.interpret(node)
     },
   }),

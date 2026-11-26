@@ -49,7 +49,7 @@ const syntaxCodec = Schema.String.check(Schema.isPattern(new RegExp(`^(?:${PATTE
 
 export const feature: Feature = defineFeature({
   name: NAME,
-  requires: ['file'],
+  requires: ['file', 'directory'],
   syntaxCodec,
   refine: (self, base) => {
     const body = new Body({
@@ -73,7 +73,7 @@ export const feature: Feature = defineFeature({
         const token = node.payload
         return Effect.gen(function* () {
           for (const target of token.targets) {
-            const attempt = yield* self.open(target).pipe(
+            const attempt = yield* (target.endsWith('/') || target.endsWith('\\') ? self.openDir(target) : self.open(target)).pipe(
               Effect.map((source) => [source] as const),
               Effect.catch((fault) => (fault.code === 'not-found' ? Effect.succeed(undefined) : Effect.fail(fault))),
             )

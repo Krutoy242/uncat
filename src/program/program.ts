@@ -58,9 +58,11 @@ export class Program {
   declare payload: (source: Source, body: string) => Effect.Effect<Payload>
   declare envelope: (source: Source, payload: Payload) => string
   declare reference: (source: Source) => string
+  declare scrub: (source: Source) => Source
   declare chunks: (text: string) => ReadonlyArray<Chunk>
   declare locate: (path: string) => Effect.Effect<string | undefined>
   declare open: (path: string) => Effect.Effect<Source, Fault>
+  declare openDir: (path: string) => Effect.Effect<Source, Fault>
   declare walk: (
     pattern: string,
     cwd: string,
@@ -132,9 +134,11 @@ export const base = (): Program =>
     payload: (_, body) => Effect.succeed(new Payload({ attrs: [], body, hidden: 0 })),
     envelope: (_, payload) => payload.body,
     reference: (source) => source.label,
+    scrub: (source) => source,
     chunks: () => [],
     locate: () => Effect.succeed(undefined),
     open: missing('file access'),
+    openDir: missing('directory listing'),
     walk: (pattern) => missing('directory walking')(pattern),
     spawn: missing('subprocess execution'),
     diagnose: Effect.succeed,

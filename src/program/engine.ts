@@ -331,6 +331,8 @@ export const diagnostics = (expansion: Expansion): ReadonlyArray<Diagnostic> => 
         subject: fault.subject,
         hint: fault.hint,
         depth: expanded.depth,
+        feature: expanded.node.meta.feature,
+        line: expanded.node.meta.line,
         ...(fault.details === undefined ? {} : { details: fault.details }),
       }),
     )

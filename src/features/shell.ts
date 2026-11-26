@@ -339,6 +339,21 @@ class ShellPort extends Context.Service<ShellPort>()('uncat/shell/ShellPort', {
   )
 }
 
+const scrubStderr = (source: Source): Source => {
+  if (source.tag !== 'shell') return source
+  const stderr = source.attrs.find(([key]) => key === 'stderr')?.[1]
+  if (stderr === undefined) return source
+  const stderrLines = stderr === '' ? 0 : stderr.replace(/\n$/, '').split('\n').length
+  return new Source({
+    ...source,
+    attrs: [
+      ...source.attrs.filter(([key]) => key !== 'stderr'),
+      ['stderr-lines', String(stderrLines)],
+      ['stderr-chars', String(stderr.length)],
+    ],
+  })
+}
+
 export const feature: Feature = defineFeature({
   name: NAME,
   concurrency: 'sequential',
@@ -366,6 +381,7 @@ export const feature: Feature = defineFeature({
         const port = yield* requirePort(ShellPort)
         return yield* port.run(command, frame.root, yield* timeout.read)
       }),
+    scrub: (source) => scrubStderr(base.scrub(source)),
     interpret: (node) => {
       const token = node.payload
       return owns(NAME)(node) && Schema.is(ShellToken)(token)

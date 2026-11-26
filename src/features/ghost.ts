@@ -128,21 +128,22 @@ const renderGhost = (
     level: number,
   ): Effect.Effect<ReadonlyArray<string>> =>
     Effect.gen(function* () {
+      const scrubbed = program.scrub(target)
       if (hasActiveNodes(children) && children !== undefined) {
-        const fits = level >= reveal || (yield* program.payload(target, leafText(target, children))).hidden === 0
-        const nested = yield* itemsOf(new Expansion({ ...children, window: target.extent }), fits ? level : reveal)
-        return [program.envelope(target, new Payload({ attrs: [], body: indent(nested.join('\n')), hidden: 0 }))]
+        const fits = level >= reveal || (yield* program.payload(scrubbed, leafText(scrubbed, children))).hidden === 0
+        const nested = yield* itemsOf(new Expansion({ ...children, window: scrubbed.extent }), fits ? level : reveal)
+        return [program.envelope(scrubbed, new Payload({ attrs: [], body: indent(nested.join('\n')), hidden: 0 }))]
       }
-      const text = leafText(target, children)
+      const text = leafText(scrubbed, children)
       if (level < reveal && children !== undefined) {
-        const payload = yield* program.payload(target, text)
+        const payload = yield* program.payload(scrubbed, text)
         if (payload.hidden === 0) {
           const body = indent(payload.body)
-          return [program.envelope(target, new Payload({ ...payload, body }))]
+          return [program.envelope(scrubbed, new Payload({ ...payload, body }))]
         }
       }
-      const payload = yield* statsPayload(program, target, text)
-      return [program.envelope(target, payload)]
+      const payload = yield* statsPayload(program, scrubbed, text)
+      return [program.envelope(scrubbed, payload)]
     })
 
   const renderBranch = (

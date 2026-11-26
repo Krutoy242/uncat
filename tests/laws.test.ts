@@ -2528,3 +2528,174 @@ describe('envelope tag parsing and non-standalone closer resilience', () => {
     ),
   )
 })
+
+describe('diagnostic metadata, directory URIs, and ghost stderr scrubbing', () => {
+  const workdirKey = program.settings.find((s) => s.kind === 'value' && s.fallback === '')?.key
+  it.live('diagnostics record feature and 1-based line across multi-line inputs', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(directFileBody, 'no direct file body found')
+        assert.isDefined(shellBody, 'no shell body found')
+        const disabledKey = program.settings.find((s) => s.kind === 'flag' && s.fallback === true)?.key
+        assert.isDefined(disabledKey, 'no shell toggle setting found')
+        if (directFileBody === undefined || shellBody === undefined || disabledKey === undefined) return
+        const missingFile = fileToken('missing-line-1.txt')
+        const cmdSample = shellBody.samples[0]
+        assert.isTrue(Predicate.isObject(cmdSample))
+        if (!Predicate.isObject(cmdSample)) return
+        const disabledCmd = print(shellBody, encode(shellBody.codec, cmdSample), program.fragments, {})
+        const doc = `${missingFile}\n\n${disabledCmd}`
+        const outcome = yield* execute(
+          program,
+          new Request({
+            input: undefined,
+            output: undefined,
+            text: doc,
+            settings: {
+              ...(workdirKey === undefined ? {} : { [workdirKey]: root }),
+              [disabledKey]: false,
+            },
+            present: false,
+          }),
+        )
+        const line1Diag = outcome.report.diagnostics.find((d) => d.line === 1)
+        const line3Diag = outcome.report.diagnostics.find((d) => d.line === 3)
+        assert.isDefined(line1Diag, 'missing diagnostic for line 1')
+        assert.isDefined(line3Diag, 'missing diagnostic for line 3')
+        assert.strictEqual(line1Diag?.feature, directFileBody.feature)
+        assert.strictEqual(line1Diag?.line, 1)
+        assert.strictEqual(line3Diag?.feature, shellBody.feature)
+        assert.strictEqual(line3Diag?.line, 3)
+      }),
+    ),
+  )
+
+  it.live('directory file URIs open as trees and ghost skeleton scrubs raw stderr', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        const spacedDir = join(root, 'spaced dir')
+        yield* Effect.promise(() => mkdir(spacedDir, { recursive: true }))
+        yield* plant(root, { 'spaced dir/inside.txt': 'inside\n' })
+        const uriScanner = program.scanners.find(
+          (scanner) => !scanner.tentative && scanner.samples.some((sample) => Predicate.hasProperty(sample, 'fragment')),
+        )
+        assert.isDefined(uriScanner, 'no URI scanner found')
+        if (uriScanner === undefined) return
+        const uriSample = uriScanner.samples[0]
+        assert.isTrue(Predicate.isObject(uriSample))
+        if (!Predicate.isObject(uriSample)) return
+        const dirUri = encode(
+          uriScanner.codec,
+          cloneWith(uriSample, {
+            path: `${pathToFileURL(spacedDir).pathname.replace(/\/+$/, '')}/`,
+            fragment: '',
+          }),
+        )
+        assert.isDefined(shellBody, 'no shell body found')
+        if (shellBody === undefined) return
+        const sample = shellBody.samples[0]
+        assert.isTrue(Predicate.isObject(sample))
+        if (!Predicate.isObject(sample)) return
+        const cmdToken = print(
+          shellBody,
+          encode(
+            shellBody.codec,
+            cloneWith(sample, {
+              command: `node -e "process.stderr.write('secret_stderr_line'); process.stdout.write('ok_out')"`,
+            }),
+          ),
+          program.fragments,
+          {},
+        )
+        const outcome = yield* execute(
+          program,
+          new Request({
+            input: undefined,
+            output: undefined,
+            text: `${dirUri}\n${cmdToken}`,
+            settings: {
+              ...(workdirKey === undefined ? {} : { [workdirKey]: root }),
+              ...shellSettings,
+            },
+            present: false,
+          }),
+        )
+        assert.strictEqual(outcome.report.diagnostics.length, 0)
+        assert.include(outcome.text, 'inside.txt')
+        assert.notInclude(outcome.skeleton, 'stderr="secret_stderr_line"')
+        assert.include(outcome.skeleton, 'stderr-lines="1"')
+        assert.include(outcome.skeleton, 'stderr-chars="18"')
+
+        const ghostKey = program.settings.find((s) => s.kind === 'count')?.key
+        if (ghostKey !== undefined) {
+          const deeper = yield* execute(
+            program,
+            new Request({
+              input: undefined,
+              output: undefined,
+              text: cmdToken,
+              settings: {
+                ...(workdirKey === undefined ? {} : { [workdirKey]: root }),
+                ...shellSettings,
+                [ghostKey]: 2,
+              },
+              present: false,
+            }),
+          )
+          assert.notInclude(deeper.skeleton, 'stderr="secret_stderr_line"')
+          assert.include(deeper.skeleton, 'stderr-lines="1"')
+          assert.include(deeper.skeleton, 'stderr-chars="18"')
+        }
+      }),
+    ),
+  )
+
+  it.live('bracket directory targets open trees and not-directory faults block alternation fallback', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        yield* Effect.promise(() => mkdir(join(root, 'spaced dir'), { recursive: true }))
+        yield* plant(root, {
+          'spaced dir/inside.txt': 'inside\n',
+          'plain.txt': 'plain\n',
+          'fallback.txt': 'fallback content\n',
+        })
+        const dirAlt = altToken(['spaced dir/'], false)
+        const dirRes = yield* inspect(root, dirAlt)
+        assert.strictEqual(dirRes.faults.length, 0)
+        assert.include(dirRes.rendered, 'inside.txt')
+
+        const notDirAlt = altToken(['plain.txt/', 'fallback.txt'], false)
+        const notDirRes = yield* inspect(root, notDirAlt)
+        assert.strictEqual(notDirRes.faults.length, 1)
+        assert.strictEqual(notDirRes.faults[0]?.code, 'not-directory')
+        assert.notInclude(notDirRes.rendered, 'fallback content')
+      }),
+    ),
+  )
+
+  it.live('directory tokens accept backslash separators while bare backslash stays prose', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(directoryBody, 'no directory body found')
+        if (directoryBody === undefined) return
+        yield* Effect.promise(() => mkdir(join(root, 'sub', 'leaf'), { recursive: true }))
+        yield* plant(root, { 'sub/leaf/item.txt': 'item\n' })
+        const mixedToken = print(directoryBody, 'sub\\leaf/', program.fragments, {})
+        const trailingToken = mixedToken.replace(/\/$/, '\\')
+        for (const token of [mixedToken, trailingToken]) {
+          const res = yield* inspect(root, token)
+          assert.strictEqual(res.faults.length, 0, token)
+          assert.include(res.rendered, 'item.txt', token)
+        }
+
+        const bareBackslash = print(directoryBody, '', program.fragments, {}).replace(/\/$/, '\\')
+        const proseNodes = yield* recognize(program, `${bareBackslash}\nword\\`, whole).pipe(within(root))
+        assert.isFalse(proseNodes.some((n) => n.meta.feature === directoryBody.feature))
+      }),
+    ),
+  )
+})

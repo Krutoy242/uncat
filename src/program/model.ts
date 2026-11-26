@@ -163,6 +163,8 @@ export class Diagnostic extends Data.Class<{
   readonly subject: string
   readonly hint: string
   readonly depth: number
+  readonly feature: string
+  readonly line: number
   readonly details?: Readonly<Record<string, unknown>>
 }> {}
 

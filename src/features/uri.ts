@@ -83,7 +83,7 @@ const scan = (text: string): Effect.Effect<ReadonlyArray<Hit>> =>
 
 export const feature: Feature = defineFeature({
   name: NAME,
-  requires: ['file'],
+  requires: ['file', 'directory'],
   syntaxCodec,
   refine: (self, base) => ({
     layers: [...base.layers, LinkPort.layer],
@@ -118,7 +118,7 @@ export const feature: Feature = defineFeature({
                   hint: cause instanceof Error ? cause.message : String(cause),
                 }),
             }),
-            (path) => Effect.map(self.open(path), (source) => [source]),
+            (path) => Effect.map(token.path.endsWith('/') ? self.openDir(path) : self.open(path), (source) => [source]),
           )
         : base.interpret(node)
     },
