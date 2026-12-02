@@ -23,7 +23,10 @@ const raw = new Presenter({
   present: (outcome) =>
     Effect.sync(() => {
       if (outcome.toStdout) process.stdout.write(outcome.text.endsWith('\n') ? outcome.text : `${outcome.text}\n`)
-      else for (const output of outcome.report.outputs) process.stdout.write(`${output.path}\n`)
+      else {
+        for (const output of outcome.report.outputs) process.stdout.write(`${output.path}\n`)
+        for (const asset of outcome.report.assets) process.stdout.write(`${asset.path}\n`)
+      }
       for (const diagnostic of outcome.report.diagnostics) {
         process.stderr.write(`uncat: ${diagnostic.message}${diagnostic.hint === '' ? '' : ` (${diagnostic.hint})`}\n`)
       }

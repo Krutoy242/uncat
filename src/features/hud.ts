@@ -257,11 +257,16 @@ const summary = (outcome: Outcome, root: string): string => {
       `| \`${(relative(root, output.path) || output.path).replaceAll('\\', '/')}\` | ${segments(output.chars / Math.max(1, report.chars), 8, false)} ${size(output.bytes)} | ${output.lines} |`,
   )
   const table = outputs.length === 0 ? [] : ['', '| output | volume | lines |', '| --- | --- | --- |', ...outputs]
+  const assets = report.assets.map(
+    (asset) =>
+      `| \`${(relative(root, asset.path) || asset.path).replaceAll('\\', '/')}\` | ${size(asset.bytes)} | \`${(relative(root, asset.source) || asset.source).replaceAll('\\', '/')}\` |`,
+  )
+  const assetTable = assets.length === 0 ? [] : ['', '| asset | size | target |', '| --- | --- | --- |', ...assets]
   const chunks =
     report.chunks.length === 0
       ? []
       : ['', `**${report.chunks.length}** located blocks · first at line ${report.chunks[0]?.from.line ?? 1}`]
-  return [headline, ...table, ...chunks].join('\n')
+  return [headline, ...table, ...assetTable, ...chunks].join('\n')
 }
 
 export const feature: Feature = defineFeature({

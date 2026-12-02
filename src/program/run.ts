@@ -82,6 +82,8 @@ const origin = Effect.fnUntraced(function* (program: Program, request: Request, 
     })
   if (request.input !== undefined && request.input !== '-') {
     const source = yield* program.open(request.input)
+    if (source.tag === 'asset')
+      return yield* fault('binary', `${request.input} looks binary`, request.input, 'only text files can be expanded')
     const target =
       request.output === undefined ? defaultTarget(resolve(root, request.input)) : resolve(root, request.output)
     return new Origin({ text: source.text, scope: source.scope, identity: source.identity, target })
@@ -139,6 +141,7 @@ export const run: (program: Program, request: Request) => Effect.Effect<Outcome,
   const active = request.present ? presenter : undefined
   const outcome = yield* Effect.gen(function* () {
     const input = yield* origin(program, request, root)
+    yield* program.beforeRun(input.target)
     return yield* Effect.gen(function* () {
       yield* program.observe(
         new Signal({
@@ -153,12 +156,14 @@ export const run: (program: Program, request: Request) => Effect.Effect<Outcome,
       )
       const attested = yield* program.attest(input.text)
       const tree = yield* expand(program, input.text)
+      const planned = yield* program.planAssets(tree, attested, input.target)
       const needsSkeleton = !request.present || presenter.skeleton
       const [rendered, skeleton] = yield* Effect.all([
         render(program, tree, attested),
         needsSkeleton ? program.tree(tree, attested) : Effect.succeed(''),
-      ])
+      ]).pipe(planned.provide)
       const text = yield* program.finalize(rendered)
+      yield* program.materializeAssets(planned.assets)
       const written = input.target === undefined ? [] : yield* persist(program, text, input.target)
       const chunks =
         input.target === undefined
@@ -175,6 +180,7 @@ export const run: (program: Program, request: Request) => Effect.Effect<Outcome,
         mode: request.present ? presenter.name : 'silent',
         skeleton,
         outputs: written.map(([file]) => file),
+        assets: planned.assets,
         chunks,
         diagnostics: diagnostics(tree),
         sources,
@@ -199,6 +205,7 @@ export const run: (program: Program, request: Request) => Effect.Effect<Outcome,
     Effect.provideService(ActivePresenter, active),
   )
   if (request.present) yield* presenter.present(outcome).pipe(Effect.provideService(Ambient.Current, frame))
+  yield* program.afterRun(program, outcome).pipe(Effect.provideService(Ambient.Current, frame))
   return outcome
 })
 

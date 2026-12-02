@@ -4,7 +4,7 @@
  * tokens, literal readings, quota conservation and idempotent expansion
  * without naming a single feature or writing a single concrete token.
  */
-import { mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises'
 import { extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { execPath, platform } from 'node:process'
 import { pathToFileURL } from 'node:url'
@@ -17,7 +17,7 @@ import { Ahead, Ambient } from '../src/kernel/index.ts'
 import { Lines, diagnostics, expand, recognize, render, visit } from '../src/program/engine.ts'
 import { applicable, decode, encode, escapeRegex, print, syntaxOf } from '../src/program/grammar.ts'
 import { Fault, Meta, Presenter, Signal, Source, Span, WalkOptions, WalkResult } from '../src/program/model.ts'
-import { ActivePresenter, base, verdict, whole } from '../src/program/program.ts'
+import { ActivePresenter, Program, base, verdict, whole } from '../src/program/program.ts'
 import { Request, execute, resolveSettings } from '../src/program/run.ts'
 import { features, program } from '../src/program/synthesis.ts'
 import { expandText, plant, scratch, within } from './harness.ts'
@@ -2695,6 +2695,391 @@ describe('diagnostic metadata, directory URIs, and ghost stderr scrubbing', () =
         const bareBackslash = print(directoryBody, '', program.fragments, {}).replace(/\/$/, '\\')
         const proseNodes = yield* recognize(program, `${bareBackslash}\nword\\`, whole).pipe(within(root))
         assert.isFalse(proseNodes.some((n) => n.meta.feature === directoryBody.feature))
+      }),
+    ),
+  )
+})
+
+describe('binary assets and reveal', () => {
+  const assetsKey = program.settings.find((setting) => setting.alias === 'a')?.key
+  const revealKey = program.settings.find((setting) => setting.alias === 'r')?.key
+  const workdirKey = program.settings.find((setting) => setting.alias === 'C')?.key
+  const ghostKey = program.settings.find((setting) => setting.alias === 'g')?.key
+  const sourceLimitKey = program.settings.find(
+    (setting) =>
+      typeof setting.fallback === 'number' &&
+      setting.fallback > 10 &&
+      Effect.runSync(
+        program.payload(dummySource, 'a'.repeat(40)).pipe(within(cwd, { [setting.key]: 12 })),
+      ).hidden > 0,
+  )?.key
+
+  it('registers -a and -r boolean flags defaulting to false', () => {
+    const assetsSetting = program.settings.find((setting) => setting.alias === 'a')
+    const revealSetting = program.settings.find((setting) => setting.alias === 'r')
+    assert.isDefined(assetsSetting)
+    assert.isDefined(revealSetting)
+    assert.strictEqual(assetsSetting?.kind, 'flag')
+    assert.strictEqual(assetsSetting?.fallback, false)
+    assert.strictEqual(revealSetting?.kind, 'flag')
+    assert.strictEqual(revealSetting?.fallback, false)
+  })
+
+  it.live('symlinks supported binaries without reading content, deduplicates collisions, and attests <asset />', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        assert.isDefined(assetsKey)
+        assert.isDefined(workdirKey)
+        assert.isDefined(directFileBody)
+        if (assetsKey === undefined || workdirKey === undefined || directFileBody === undefined) return
+        const rawFrag = program.fragments.find(
+          (f) => f.position === 'prefix' && f.pattern(directFileBody.sigil) === escapeRegex(directFileBody.sigil),
+        )
+        assert.isDefined(rawFrag)
+        if (rawFrag === undefined) return
+
+        const root = yield* scratch
+        const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01])
+        const asciiPdf = '%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n'
+        yield* Effect.promise(async () => {
+          await mkdir(join(root, 'a'), { recursive: true })
+          await mkdir(join(root, 'b'), { recursive: true })
+          await mkdir(join(root, 'docs'), { recursive: true })
+          await mkdir(join(root, 'notes'), { recursive: true })
+          await writeFile(join(root, 'a', 'shot.png'), pngBytes)
+          await writeFile(join(root, 'b', 'shot.png'), pngBytes)
+          await writeFile(join(root, 'docs', 'spec.pdf'), asciiPdf)
+          await writeFile(join(root, 'notes', 'icon.svg'), '<svg/>')
+        })
+
+        const tokA = fileToken('a/shot.png')
+        const tokB = fileToken('b/shot.png')
+        const tokPdf = fileToken('docs/spec.pdf')
+        const tokSvg = fileToken('notes/icon.svg')
+        const rawTok = print(
+          directFileBody,
+          'a/shot.png',
+          program.fragments,
+          { [rawFrag.feature]: encode(rawFrag.codec, rawFrag.samples(directFileBody.sigil)[0]) },
+        )
+        yield* plant(root, {
+          'prompt.md': `${tokA}\n${tokB}\n${tokPdf}\n${tokSvg}\nRef ${rawTok}\n`,
+        })
+
+        const outcome = yield* execute(
+          program,
+          new Request({
+            input: 'prompt.md',
+            output: undefined,
+            text: undefined,
+            settings: {
+              [workdirKey]: root,
+              [assetsKey]: true,
+              ...(ghostKey === undefined ? {} : { [ghostKey]: 1 }),
+            },
+            present: false,
+          }),
+        )
+
+        assert.strictEqual(outcome.report.diagnostics.length, 0)
+        assert.strictEqual(outcome.report.outputs.length, 1)
+        assert.strictEqual(outcome.report.assets.length, 3)
+
+        const writtenPath = outcome.report.outputs[0]?.path ?? ''
+        const written = yield* Effect.promise(() => readFile(writtenPath, 'utf8'))
+        assert.include(written, '<asset path="a/shot.png" file="prompt_shot.png" bytes="10" />')
+        assert.include(written, '<asset path="b/shot.png" file="prompt_shot_2.png" bytes="10" />')
+        assert.include(written, `<asset path="docs/spec.pdf" file="prompt_spec.pdf" bytes="${asciiPdf.length}" />`)
+        assert.include(written, '<file path="notes/icon.svg">')
+        assert.include(written, 'Ref prompt_shot.png')
+        assert.notInclude(outcome.skeleton, 'line-count="0"')
+        assert.include(outcome.skeleton, '<asset path="a/shot.png" file="prompt_shot.png" bytes="10" />')
+
+        for (const asset of outcome.report.assets) {
+          const info = yield* Effect.promise(() => lstat(asset.path))
+          assert.isTrue(info.isSymbolicLink(), asset.path)
+          const resolvedLink = yield* Effect.promise(() => realpath(asset.path))
+          const resolvedSource = yield* Effect.promise(() => realpath(asset.source))
+          assert.strictEqual(resolvedLink, resolvedSource)
+        }
+
+        const rerun = yield* execute(
+          program,
+          new Request({
+            input: 'prompt.md',
+            output: undefined,
+            text: undefined,
+            settings: { [workdirKey]: root, [assetsKey]: true },
+            present: false,
+          }),
+        )
+        assert.strictEqual(rerun.report.assets.length, 3)
+
+        yield* plant(root, { 'followup.md': `${written}\n${tokA}\n` })
+        const attested = yield* execute(
+          program,
+          new Request({
+            input: 'followup.md',
+            output: 'followup_.md',
+            text: undefined,
+            settings: { [workdirKey]: root, [assetsKey]: true },
+            present: false,
+          }),
+        )
+        assert.strictEqual(attested.report.assets.length, 0)
+        const followupText = yield* Effect.promise(() => readFile(join(root, 'followup_.md'), 'utf8'))
+        assert.include(followupText, '<asset path="a/shot.png" ref="above" />')
+
+        if (sourceLimitKey !== undefined) {
+          yield* plant(root, { 'tiny.md': `Ref ${rawTok}\n` })
+          const tiny = yield* execute(
+            program,
+            new Request({
+              input: 'tiny.md',
+              output: 'tiny_.md',
+              text: undefined,
+              settings: { [workdirKey]: root, [assetsKey]: true, [sourceLimitKey]: 5 },
+              present: false,
+            }),
+          )
+          assert.strictEqual(tiny.text.trim(), 'Ref tiny_shot.png')
+        }
+
+        yield* plant(root, {
+          'child.md': `Nested ${tokA}\n`,
+          'first.md': `${fileToken('child.md')}\n`,
+        })
+        const parentFirst = yield* execute(
+          program,
+          new Request({
+            input: 'first.md',
+            output: 'first_.md',
+            text: undefined,
+            settings: { [workdirKey]: root, [assetsKey]: true },
+            present: false,
+          }),
+        )
+        assert.strictEqual(parentFirst.report.assets.length, 1)
+        const firstText = yield* Effect.promise(() => readFile(join(root, 'first_.md'), 'utf8'))
+        yield* plant(root, { 'second.md': `${firstText}\n${fileToken('child.md')}\n` })
+        const attestedParent = yield* execute(
+          program,
+          new Request({
+            input: 'second.md',
+            output: 'second_.md',
+            text: undefined,
+            settings: { [workdirKey]: root, [assetsKey]: true },
+            present: false,
+          }),
+        )
+        assert.strictEqual(attestedParent.report.assets.length, 0)
+      }),
+    ),
+  )
+
+  it.live('enforces output requirement, binary root rejection, symlink safety, slice faults, and glob skipping', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        assert.isDefined(assetsKey)
+        assert.isDefined(workdirKey)
+        assert.isDefined(directFileBody)
+        assert.isDefined(globBody)
+        if (
+          assetsKey === undefined ||
+          workdirKey === undefined ||
+          directFileBody === undefined ||
+          globBody === undefined
+        )
+          return
+
+        const root = yield* scratch
+        const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01])
+        const zipBytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x00])
+        yield* Effect.promise(async () => {
+          await mkdir(join(root, 'dir.png'), { recursive: true })
+          await mkdir(join(root, 'mix'), { recursive: true })
+          await mkdir(join(root, 'zips'), { recursive: true })
+          await writeFile(join(root, 'shot.png'), pngBytes)
+          await writeFile(join(root, 'second.png'), pngBytes)
+          await writeFile(join(root, 'mix', 'ok.png'), pngBytes)
+          await writeFile(join(root, 'mix', 'skip.zip'), zipBytes)
+          await writeFile(join(root, 'mix', 'note.txt'), 'hello\n')
+          await writeFile(join(root, 'zips', 'only.zip'), zipBytes)
+        })
+
+        const noOutputExit = yield* Effect.exit(
+          execute(
+            program,
+            new Request({
+              input: undefined,
+              output: undefined,
+              text: fileToken('shot.png'),
+              settings: { [workdirKey]: root, [assetsKey]: true },
+              present: false,
+            }),
+          ),
+        )
+        assert.isTrue(Exit.isFailure(noOutputExit))
+
+        const cliPath = resolve(cwd, 'src/cli.ts')
+        const regUrl = pathToFileURL(resolve(cwd, 'build/register.ts')).href
+        const cliRes = yield* Effect.promise(() =>
+          spawn(execPath, ['--import', regUrl, cliPath, '-C', root, '-a', '-'], {
+            stdin: { string: `${fileToken('shot.png')}\n` },
+          }).catch((error: unknown) => error),
+        )
+        assert.isTrue(Predicate.isObject(cliRes) && 'exitCode' in cliRes && cliRes.exitCode === 2)
+
+        const rootBinaryExit = yield* Effect.exit(
+          execute(
+            program,
+            new Request({
+              input: 'shot.png',
+              output: 'out.md',
+              text: undefined,
+              settings: { [workdirKey]: root, [assetsKey]: true },
+              present: false,
+            }),
+          ),
+        )
+        assert.isTrue(Exit.isFailure(rootBinaryExit))
+
+        const dirAndSliceTok = [
+          fileToken('dir.png'),
+          print(directFileBody, 'shot.png', program.fragments, lineOneSliceMark),
+          labeledFileBody === undefined || !Predicate.isObject(labeledFileSample)
+            ? ''
+            : print(
+                labeledFileBody,
+                encode(labeledFileBody.codec, cloneWith(labeledFileSample, { ...labeledFileSample, target: 'shot.png#L1-2' })),
+                program.fragments,
+                {},
+              ),
+        ]
+          .filter((item) => item !== '')
+          .join('\n')
+        yield* plant(root, { 'faults.md': `${dirAndSliceTok}\n` })
+        const faultOutcome = yield* execute(
+          program,
+          new Request({
+            input: 'faults.md',
+            output: undefined,
+            text: undefined,
+            settings: { [workdirKey]: root, [assetsKey]: true },
+            present: false,
+          }),
+        )
+        const expectedSlices = 1 + (labeledFileBody !== undefined && Predicate.isObject(labeledFileSample) ? 1 : 0)
+        assert.isTrue(faultOutcome.report.diagnostics.some((d) => d.code === 'is-directory'))
+        assert.strictEqual(
+          faultOutcome.report.diagnostics.filter((d) => d.code === 'asset-slice').length,
+          expectedSlices,
+        )
+
+        const globToken = print(globBody, 'mix/*', program.fragments, {})
+        const zipGlobToken = print(globBody, 'zips/*', program.fragments, {})
+        yield* plant(root, { 'glob.md': `${globToken}\n${zipGlobToken}\n` })
+        const globOutcome = yield* execute(
+          program,
+          new Request({
+            input: 'glob.md',
+            output: undefined,
+            text: undefined,
+            settings: { [workdirKey]: root, [assetsKey]: true },
+            present: false,
+          }),
+        )
+        assert.strictEqual(globOutcome.report.assets.length, 1)
+        const globText = yield* Effect.promise(() => readFile(join(root, 'glob_.md'), 'utf8'))
+        assert.include(globText, '<asset path="mix/ok.png"')
+        assert.include(globText, '<file path="mix/note.txt">')
+        assert.isTrue(globOutcome.report.diagnostics.some((d) => d.code === 'no-match'))
+
+        yield* plant(root, {
+          'clash.md': `${fileToken('shot.png')}\n${fileToken('second.png')}\n`,
+          'clash_second.png': 'real file\n',
+        })
+        const clashExit = yield* Effect.exit(
+          execute(
+            program,
+            new Request({
+              input: 'clash.md',
+              output: undefined,
+              text: undefined,
+              settings: { [workdirKey]: root, [assetsKey]: true },
+              present: false,
+            }),
+          ),
+        )
+        assert.isTrue(Exit.isFailure(clashExit))
+        const rolledBack = yield* Effect.promise(() =>
+          lstat(join(root, 'clash_shot.png')).then(
+            () => true,
+            () => false,
+          ),
+        )
+        const bundleWritten = yield* Effect.promise(() =>
+          lstat(join(root, 'clash_.md')).then(
+            () => true,
+            () => false,
+          ),
+        )
+        assert.isFalse(rolledBack)
+        assert.isFalse(bundleWritten)
+      }),
+    ),
+  )
+
+  it.live('invokes reveal across outputs and assets even on present=false or diagnostic runs, and never fails on reveal error', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        assert.isDefined(assetsKey)
+        assert.isDefined(revealKey)
+        assert.isDefined(workdirKey)
+        if (assetsKey === undefined || revealKey === undefined || workdirKey === undefined) return
+
+        const root = yield* scratch
+        yield* Effect.promise(() => writeFile(join(root, 'pic.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01])))
+        yield* plant(root, { 'bundle.md': `${fileToken('pic.png')}\n${fileToken('missing.txt')}\n` })
+
+        const seen: Array<ReadonlyArray<string>> = []
+        const spied = new Program({
+          ...program,
+          reveal: (paths) =>
+            Effect.sync(() => {
+              seen.push(paths)
+            }),
+        })
+        const outcome = yield* execute(
+          spied,
+          new Request({
+            input: 'bundle.md',
+            output: undefined,
+            text: undefined,
+            settings: { [workdirKey]: root, [assetsKey]: true, [revealKey]: true },
+            present: false,
+          }),
+        )
+        assert.isAbove(outcome.report.diagnostics.length, 0)
+        assert.strictEqual(seen.length, 1)
+        assert.deepStrictEqual(seen[0], [join(root, 'bundle_.md'), join(root, 'bundle_pic.png')])
+
+        const failing = new Program({
+          ...program,
+          reveal: () =>
+            Effect.fail(new Fault({ code: 'reveal', message: 'no display', subject: '', hint: 'headless' })),
+        })
+        const resilient = yield* execute(
+          failing,
+          new Request({
+            input: 'bundle.md',
+            output: 'out.md',
+            text: undefined,
+            settings: { [workdirKey]: root, [assetsKey]: true, [revealKey]: true },
+            present: false,
+          }),
+        )
+        assert.strictEqual(resilient.report.diagnostics.length, outcome.report.diagnostics.length)
       }),
     ),
   )

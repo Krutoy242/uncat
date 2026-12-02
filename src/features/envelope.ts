@@ -102,7 +102,7 @@ const blocks = (text: string): ReadonlyArray<Block> => {
     )
     if (closing === '/') {
       if (!atLineEnd) continue
-      found.push(new Block(tag, attrs, match.index, afterOpen, false))
+      found.push(new Block(tag, attrs, match.index, afterOpen, !attrs.has('ref') && attrs.has('file')))
       cursor = afterOpen
       continue
     }

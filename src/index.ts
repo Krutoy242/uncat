@@ -8,7 +8,7 @@ import { Fault, Outcome } from './program/model.ts'
 import { Request, execute } from './program/run.ts'
 import { program } from './program/synthesis.ts'
 
-export { Chunk, Diagnostic, Fault, OutputFile, Outcome, Position, Report } from './program/model.ts'
+export { AssetFile, Chunk, Diagnostic, Fault, OutputFile, Outcome, Position, Report } from './program/model.ts'
 
 export const run = (request: {
   readonly input?: string

@@ -57,7 +57,7 @@ export class FeatureSpec<
 
 export class DesignRuleViolation extends Data.Error<{
   readonly feature: string
-  readonly rule: 'requires' | 'excludes' | 'unique'
+  readonly rule: 'requires' | 'excludes' | 'unique' | 'cycle'
   readonly other: string
 }> {
   readonly _tag = 'DesignRuleViolation' as const
@@ -104,15 +104,50 @@ const verify = <Kernel extends object>(features: ReadonlyArray<AnySpec<Kernel>>)
   }
 }
 
+const order = <Spec extends { readonly name: string; readonly requires: ReadonlyArray<string> }>(
+  features: ReadonlyArray<Spec>,
+): ReadonlyArray<Spec> => {
+  const indexOf = new Map(features.map((feature, index) => [feature.name, index] as const))
+  const dependents = new Map<string, Array<string>>(features.map((feature) => [feature.name, []]))
+  const indegree = new Map<string, number>()
+  for (const feature of features) {
+    const deps = [...new Set(feature.requires)]
+    indegree.set(feature.name, deps.length)
+    for (const dep of deps) dependents.get(dep)?.push(feature.name)
+  }
+  const ready = features.filter((feature) => (indegree.get(feature.name) ?? 0) === 0).map((feature) => feature.name)
+  const ordered: Array<Spec> = []
+  while (ready.length > 0) {
+    ready.sort((a, b) => (indexOf.get(a) ?? 0) - (indexOf.get(b) ?? 0))
+    const name = ready.shift() ?? ''
+    const index = indexOf.get(name)
+    const spec = index === undefined ? undefined : features[index]
+    if (spec !== undefined) ordered.push(spec)
+    for (const next of dependents.get(name) ?? []) {
+      const left = (indegree.get(next) ?? 1) - 1
+      indegree.set(next, left)
+      if (left === 0) ready.push(next)
+    }
+  }
+  if (ordered.length < features.length) {
+    const done = new Set(ordered.map((feature) => feature.name))
+    const stuck = features.find((feature) => !done.has(feature.name))
+    const dep = stuck?.requires.find((req) => !done.has(req)) ?? stuck?.name ?? ''
+    throw new DesignRuleViolation({ feature: stuck?.name ?? '', rule: 'cycle', other: dep })
+  }
+  return ordered
+}
+
 export const synthesize = <Kernel extends object, const Features extends ReadonlyArray<AnySpec<Kernel>>>(
   base: () => Kernel,
   features: Features & DesignRules<Kernel, Features>,
-): Synthesized<Kernel, Features> => {
+): Synthesized<Kernel, ReadonlyArray<Features[number]>> => {
   verify(features)
   const self = base()
-  for (const feature of features) {
+  const ordered = order<Features[number]>(features)
+  for (const feature of ordered) {
     const before: Kernel = { ...self }
     Object.assign(self, feature.refine(self, before))
   }
-  return new Synthesized(self, features)
+  return new Synthesized(self, ordered)
 }

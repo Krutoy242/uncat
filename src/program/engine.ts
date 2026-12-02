@@ -230,7 +230,9 @@ const expandNode = Effect.fnUntraced(function* (
   )
   const settleBranch = Effect.fnUntraced(function* (source: Source, index: number) {
     const lines = new Lines(source.text)
-    const scoped = new Source({ ...source, extent: mr.intersect(source.extent, program.extent(node, lines.size)) })
+    const requested = program.extent(node, lines.size)
+    yield* program.validate(node, source, requested)
+    const scoped = new Source({ ...source, extent: mr.intersect(source.extent, requested) })
     const branchId = `${id}#${index}`
     if (lines.size > 0 && lines.clip(scoped.extent).length === 0) {
       return yield* new Fault({

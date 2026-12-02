@@ -357,7 +357,29 @@ export const feature: Feature = defineFeature({
                 hint: 'check the pattern or your ignore rules',
               })
             }
-            return yield* Effect.forEach(result.files, (file) => self.open(resolve(file)), { concurrency: 16 })
+            const opened = yield* Effect.forEach(
+              result.files,
+              (file) =>
+                self.open(resolve(file)).pipe(
+                  Effect.map((source) => [source] as const),
+                  Effect.catch((fault) =>
+                    Effect.flatMap(self.onGlobFault(fault), (decision) =>
+                      decision === 'skip' ? Effect.succeed([] as const) : Effect.fail(fault),
+                    ),
+                  ),
+                ),
+              { concurrency: 16 },
+            )
+            const kept = opened.flat()
+            if (kept.length === 0) {
+              return yield* new Fault({
+                code: 'no-match',
+                message: `${pattern} matched no supported files`,
+                subject: pattern,
+                hint: 'check the pattern or your ignore rules',
+              })
+            }
+            return kept
           })
         : base.interpret(node)
     },

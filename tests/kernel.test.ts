@@ -106,14 +106,28 @@ describe('feature equation', () => {
     assert.deepStrictEqual(kernel.trail, ['a', 'b'])
   })
 
-  it('rejects unmet requirements, exclusions and duplicates', () => {
+  it('folds refinements in topological order while preserving independent input order', () => {
+    const { kernel } = synthesize(base, [step('c'), step('b', ['a']), step('a')])
+    assert.strictEqual(kernel.count, 3)
+    assert.deepStrictEqual(kernel.trail, ['c', 'a', 'b'])
+  })
+
+  it('rejects unmet requirements, exclusions, duplicates and cycles', () => {
     const attempts: ReadonlyArray<ReadonlyArray<FeatureSpec<Counter>>> = [
       [step('a', ['missing'])],
       [step('a'), step('b', [], ['a'])],
       [step('a'), step('a')],
+      [step('a', ['b']), step('b', ['a'])],
     ]
     for (const features of attempts) {
       assert.throws(() => synthesize(base, features), DesignRuleViolation)
+    }
+    try {
+      synthesize(base, [step('a', ['b']), step('b', ['a'])])
+      assert.fail('expected cycle error')
+    } catch (error) {
+      assert.instanceOf(error, DesignRuleViolation)
+      if (error instanceof DesignRuleViolation) assert.strictEqual(error.rule, 'cycle')
     }
   })
 })

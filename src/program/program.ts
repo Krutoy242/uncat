@@ -8,6 +8,7 @@ import { Context, Effect, Layer, Option, Schema } from 'effect'
 import * as mr from 'multi-integer-range'
 import { Ahead } from '../kernel/index.ts'
 import {
+  AssetFile,
   Attestation,
   Body,
   Branch,
@@ -17,6 +18,7 @@ import {
   Fragment,
   Meta,
   Occurrence,
+  Outcome,
   Payload,
   Presenter,
   Replacement,
@@ -80,6 +82,20 @@ export class Program {
   ) => <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
   declare workdir: (start: string) => Effect.Effect<string, Fault>
   declare selectPresenter: () => Effect.Effect<Presenter, Fault>
+  declare beforeRun: (target: string | undefined) => Effect.Effect<void, Fault>
+  declare validate: (node: Ahead.Annotated<Meta, unknown>, source: Source, requested: mr.MIR) => Effect.Effect<void, Fault>
+  declare onGlobFault: (fault: Fault) => Effect.Effect<'skip' | 'fail'>
+  declare planAssets: (
+    root: Expansion,
+    attested: ReadonlyArray<Attestation>,
+    target: string | undefined,
+  ) => Effect.Effect<{
+    readonly assets: ReadonlyArray<AssetFile>
+    readonly provide: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+  }>
+  declare materializeAssets: (assets: ReadonlyArray<AssetFile>) => Effect.Effect<void, Fault>
+  declare reveal: (paths: ReadonlyArray<string>) => Effect.Effect<void, Fault>
+  declare afterRun: (program: Program, outcome: Outcome) => Effect.Effect<void>
   constructor(slots: Program) {
     Object.assign(this, slots)
   }
@@ -150,6 +166,13 @@ export const base = (): Program =>
     nest: () => (effect) => effect,
     workdir: Effect.succeed,
     selectPresenter: () => Effect.succeed(silentPresenter),
+    beforeRun: () => Effect.void,
+    validate: () => Effect.void,
+    onGlobFault: () => Effect.succeed('fail'),
+    planAssets: () => Effect.succeed({ assets: [], provide: (effect) => effect }),
+    materializeAssets: () => Effect.void,
+    reveal: () => Effect.void,
+    afterRun: () => Effect.void,
   })
 
 export class Feature extends Ahead.FeatureSpec<Program, string, string, string, Schema.Codec<unknown, string>> {}

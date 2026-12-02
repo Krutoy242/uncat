@@ -175,10 +175,18 @@ export class OutputFile extends Data.Class<{
   readonly lines: number
 }> {}
 
+export class AssetFile extends Data.Class<{
+  readonly source: string
+  readonly path: string
+  readonly name: string
+  readonly bytes: number
+}> {}
+
 export class Report extends Data.Class<{
   readonly mode: string
   readonly skeleton: string
   readonly outputs: ReadonlyArray<OutputFile>
+  readonly assets: ReadonlyArray<AssetFile>
   readonly chunks: ReadonlyArray<Chunk>
   readonly diagnostics: ReadonlyArray<Diagnostic>
   readonly sources: number
