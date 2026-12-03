@@ -3083,4 +3083,24 @@ describe('binary assets and reveal', () => {
       }),
     ),
   )
+
+  it.live('executes real RevealPort headlessly with empty paths and no-output runs without side effects', () =>
+    Effect.gen(function* () {
+      assert.isDefined(revealKey)
+      if (revealKey === undefined) return
+      yield* program.reveal([]).pipe(within(cwd))
+      const outcome = yield* execute(
+        program,
+        new Request({
+          input: undefined,
+          output: undefined,
+          text: 'plain prose',
+          settings: { [revealKey]: true },
+          present: false,
+        }),
+      )
+      assert.strictEqual(outcome.text, 'plain prose')
+      assert.strictEqual(outcome.report.outputs.length, 0)
+    }),
+  )
 })
