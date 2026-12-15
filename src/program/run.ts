@@ -163,7 +163,7 @@ export const run: (program: Program, request: Request) => Effect.Effect<Outcome,
         needsSkeleton ? program.tree(tree, attested) : Effect.succeed(''),
       ]).pipe(planned.provide)
       const text = yield* program.finalize(rendered)
-      yield* program.materializeAssets(planned.assets)
+      if (input.target !== undefined) yield* program.materializeAssets(planned.assets)
       const written = input.target === undefined ? [] : yield* persist(program, text, input.target)
       const chunks =
         input.target === undefined

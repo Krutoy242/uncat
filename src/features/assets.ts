@@ -21,6 +21,7 @@ const SUPPORTED: ReadonlySet<string> = new Set([
   'png',
   'webp',
   'gif',
+  'bmp',
   'pdf',
   'docx',
   'xlsx',
@@ -32,6 +33,12 @@ const assets = flag({
   alias: 'a',
   description: 'Symlink supported binary files alongside the output bundle',
   fallback: false,
+})
+
+const materialize = flag({
+  key: 'materialize',
+  description: 'Materialize asset symlinks on disk during the run',
+  fallback: true,
 })
 
 const AssetContext: Context.Reference<ReadonlyMap<string, AssetFile>> = Context.Reference<
@@ -148,11 +155,11 @@ export const feature: Feature = defineFeature({
   requires: ['file', 'envelope', 'truncate'],
   refine: (self, base) => ({
     layers: [...base.layers, AssetPort.layer],
-    settings: [...base.settings, assets],
+    settings: [...base.settings, assets, materialize],
     beforeRun: (target) =>
       Effect.gen(function* () {
         yield* base.beforeRun(target)
-        if ((yield* assets.read) && target === undefined) {
+        if ((yield* assets.read) && (yield* materialize.read) && target === undefined) {
           yield* failure(
             'assets-require-output',
             '',
@@ -206,7 +213,7 @@ export const feature: Feature = defineFeature({
       ),
     planAssets: (root, attested, target) =>
       Effect.gen(function* () {
-        if (!(yield* assets.read) || target === undefined) return yield* base.planAssets(root, attested, target)
+        if (!(yield* assets.read)) return yield* base.planAssets(root, attested, target)
         const occurrences: Array<Occurrence> = []
         const members = new Map<string, Array<Branch>>()
         visit(root, (expanded, branch) => {
@@ -247,8 +254,8 @@ export const feature: Feature = defineFeature({
           }
         }
         collect(root)
-        const folder = dirname(target)
-        const prefix = prefixOf(target)
+        const folder = target === undefined ? undefined : dirname(target)
+        const prefix = target === undefined ? 'asset_' : prefixOf(target)
         const used = new Set<string>()
         const planned = new Map<string, AssetFile>()
         const ordered: Array<AssetFile> = []
@@ -258,7 +265,7 @@ export const feature: Feature = defineFeature({
           const name = nextName(prefix, sourcePath, used)
           const entry = new AssetFile({
             source: sourcePath,
-            path: join(folder, name),
+            path: folder === undefined ? name : join(folder, name),
             name,
             bytes: bytesOf(source),
           })
