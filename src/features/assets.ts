@@ -281,7 +281,7 @@ export const feature: Feature = defineFeature({
     materializeAssets: (items) =>
       Effect.gen(function* () {
         yield* base.materializeAssets(items)
-        if (items.length === 0) return
+        if (!(yield* materialize.read) || items.length === 0) return
         const port = yield* requirePort(AssetPort)
         const created: Array<string> = []
         for (const asset of items) {
