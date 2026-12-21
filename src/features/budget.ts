@@ -4,13 +4,14 @@
  * from contexts larger than they can accept.
  */
 import { Effect, Schema } from 'effect'
+import { utf8PrefixEnd } from '../program/engine.ts'
 import { Signal, value } from '../program/model.ts'
 import { Feature, defineFeature } from '../program/program.ts'
 
 const limit = value({
   key: 'totalLimit',
-  description: 'Characters allowed in the whole expanded output',
-  placeholder: '<chars>',
+  description: 'UTF-8 bytes allowed in the whole expanded output',
+  placeholder: '<bytes>',
   codec: Schema.NumberFromString.check(Schema.isInt(), Schema.isGreaterThan(0)),
   fallback: 2_000_000,
 })
@@ -23,10 +24,16 @@ export const feature: Feature = defineFeature({
       Effect.gen(function* () {
         const finished = yield* base.finalize(text)
         const max = yield* limit.read
-        if (finished.length <= max) return finished
-        const boundary = finished.lastIndexOf('\n', max)
-        const cut = boundary >= max / 2 ? boundary : max
+        if (Buffer.byteLength(finished, 'utf8') <= max) return finished
+        const markerBytes = Buffer.byteLength(`\n⟪ output capped: ${finished.length} chars omitted ⟫\n`, 'utf8')
+        const fitsMarker = max >= markerBytes
+        const budget = fitsMarker ? max - markerBytes : max
+        const cap = utf8PrefixEnd(finished, budget)
+        const minCut = utf8PrefixEnd(finished, Math.floor(budget / 2))
+        const boundary = fitsMarker ? finished.lastIndexOf('\n', cap) : cap > 0 ? finished.lastIndexOf('\n', cap - 1) : -1
+        const cut = boundary >= minCut ? boundary : cap
         const omitted = finished.length - cut
+        const omittedBytes = Buffer.byteLength(finished.slice(cut), 'utf8')
         yield* self.observe(
           new Signal({
             kind: 'fault',
@@ -34,11 +41,13 @@ export const feature: Feature = defineFeature({
             parent: '',
             label: 'output',
             depth: 0,
-            bytes: omitted,
+            bytes: omittedBytes,
             detail: `output capped, ${omitted} chars omitted`,
           }),
         )
-        return `${finished.slice(0, cut)}\n⟪ output capped: ${omitted} chars omitted ⟫\n`
+        return fitsMarker
+          ? `${finished.slice(0, cut)}\n⟪ output capped: ${omitted} chars omitted ⟫\n`
+          : finished.slice(0, cut)
       }),
   }),
 })

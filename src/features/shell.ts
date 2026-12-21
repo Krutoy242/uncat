@@ -403,7 +403,22 @@ export const feature: Feature = defineFeature({
               ['ms', String(Math.round(result.durationMs))],
             ]
             if (result.cwd !== frame.root) attrs.push(['cwd', result.cwd])
-            if (result.stderr !== '') attrs.push(['stderr', result.stderr])
+            if (result.stderr !== '') {
+              const errPayload = yield* self.payload(
+                new Source({
+                  tag: 'stderr',
+                  attrs: [],
+                  identity: '',
+                  label: command,
+                  scope: frame.scope,
+                  kind: 'stderr',
+                  text: result.stderr,
+                  extent: whole,
+                }),
+                result.stderr,
+              )
+              attrs.push(['stderr', errPayload.body])
+            }
             return [
               new Source({
                 tag: 'shell',

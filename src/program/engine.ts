@@ -25,6 +25,52 @@ import { Program, Tentative, verdict, whole } from './program.ts'
 
 export { Branch, Expanded, Expansion }
 
+const utf8Step = (text: string, index: number): readonly [number, number] => {
+  const code = text.charCodeAt(index)
+  const pair =
+    code >= 0xd800 &&
+    code <= 0xdbff &&
+    index + 1 < text.length &&
+    text.charCodeAt(index + 1) >= 0xdc00 &&
+    text.charCodeAt(index + 1) <= 0xdfff
+  return [pair ? 2 : 1, code < 0x80 ? 1 : code < 0x800 ? 2 : pair ? 4 : 3] as const
+}
+
+export const utf8FirstStep = (text: string): number => (text.length === 0 ? 0 : utf8Step(text, 0)[0])
+
+export const utf8PrefixEnd = (text: string, maxBytes: number): number => {
+  if (maxBytes <= 0) return 0
+  let bytes = 0
+  let index = 0
+  while (index < text.length) {
+    const [step, size] = utf8Step(text, index)
+    if (bytes + size > maxBytes) break
+    bytes += size
+    index += step
+  }
+  return index
+}
+
+export const utf8SuffixStart = (text: string, maxBytes: number): number => {
+  if (maxBytes <= 0) return text.length
+  let bytes = 0
+  let index = text.length
+  while (index > 0) {
+    const code = text.charCodeAt(index - 1)
+    const pair =
+      code >= 0xdc00 &&
+      code <= 0xdfff &&
+      index >= 2 &&
+      text.charCodeAt(index - 2) >= 0xd800 &&
+      text.charCodeAt(index - 2) <= 0xdbff
+    const size = code < 0x80 ? 1 : code < 0x800 ? 2 : pair ? 4 : 3
+    if (bytes + size > maxBytes) break
+    bytes += size
+    index -= pair ? 2 : 1
+  }
+  return index
+}
+
 export class Lines {
   readonly text: string
   readonly starts: ReadonlyArray<number>
@@ -287,7 +333,7 @@ const expandNode = Effect.fnUntraced(function* (
     return settle({ fault })
   }
   const { branches } = outcome
-  const bytes = branches.reduce((total, branch) => total + branch.source.text.length, 0)
+  const bytes = branches.reduce((total, branch) => total + Buffer.byteLength(branch.source.text, 'utf8'), 0)
   yield* signal(program, {
     kind: 'close',
     id,

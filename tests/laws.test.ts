@@ -379,7 +379,7 @@ describe('quota conservation', () => {
         while (prefix < text.length && payload.body[prefix] === text[prefix]) prefix++
         let suffix = 0
         while (
-          suffix < text.length - prefix &&
+          suffix < payload.body.length - prefix &&
           payload.body[payload.body.length - 1 - suffix] === text[text.length - 1 - suffix]
         )
           suffix++
@@ -3102,5 +3102,244 @@ describe('binary assets and reveal', () => {
       assert.strictEqual(outcome.text, 'plain prose')
       assert.strictEqual(outcome.report.outputs.length, 0)
     }),
+  )
+})
+
+const hasLoneSurrogate = (text: string): boolean => {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1)
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true
+      i++
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true
+    }
+  }
+  return false
+}
+
+const probeSource = (text: string): Source =>
+  new Source({
+    tag: 'probe',
+    attrs: [],
+    identity: '',
+    label: 'probe',
+    scope: cwd,
+    kind: 'txt',
+    text,
+    extent: whole,
+  })
+
+describe('byte quota ceilings and sharding', () => {
+  const numeric = program.settings.filter((setting) => setting.kind === 'value' && typeof setting.fallback === 'number')
+  const sourceLimitSetting = numeric.find(
+    (setting) =>
+      Effect.runSync(
+        program.payload(probeSource('a'.repeat(120)), 'a'.repeat(120)).pipe(within(cwd, { [setting.key]: 64 })),
+      ).hidden > 0,
+  )
+  const shardLimitSetting = numeric.find(
+    (setting) =>
+      Effect.runSync(program.split('a'.repeat(120)).pipe(within(cwd, { [setting.key]: 64 }))).length > 1,
+  )
+  const totalLimitSetting = numeric.find(
+    (setting) =>
+      Effect.runSync(program.finalize('a'.repeat(120)).pipe(within(cwd, { [setting.key]: 64 }))).length < 120,
+  )
+  const workdirKey = program.settings.find((setting) => setting.alias === 'C')?.key
+
+  it.effect('enforces UTF-8 byte ceiling and surrogate safety for single-source payloads', () =>
+    Effect.gen(function* () {
+      assert.isDefined(sourceLimitSetting)
+      if (sourceLimitSetting === undefined) return
+      const key = sourceLimitSetting.key
+      const samples = [
+        'a'.repeat(200),
+        'Привет мир\n'.repeat(25),
+        '🚀✨🔥\n'.repeat(25),
+        'a'.repeat(63) + '\n' + 'b'.repeat(60),
+      ]
+      for (const limit of [12, 64, 128]) {
+        for (const text of samples) {
+          const payload = yield* program.payload(probeSource(text), text).pipe(within(cwd, { [key]: limit }))
+          assert.isAtMost(Buffer.byteLength(payload.body, 'utf8'), limit)
+          assert.isFalse(hasLoneSurrogate(payload.body))
+        }
+        for (let extra = 1; extra <= 30; extra++) {
+          const text = 'x'.repeat(limit + extra)
+          const payload = yield* program.payload(probeSource(text), text).pipe(within(cwd, { [key]: limit }))
+          assert.isAtMost(Buffer.byteLength(payload.body, 'utf8'), limit)
+          assert.isBelow(Buffer.byteLength(payload.body, 'utf8'), Buffer.byteLength(text, 'utf8'))
+        }
+      }
+      assert.isDefined(shardLimitSetting)
+      if (shardLimitSetting !== undefined) {
+        assert.isBelow(Number(sourceLimitSetting.fallback), Number(shardLimitSetting.fallback))
+      }
+    }),
+  )
+
+  it.effect('enforces UTF-8 byte ceiling, boundary offsets, and surrogate safety when sharding', () =>
+    Effect.gen(function* () {
+      assert.isDefined(shardLimitSetting)
+      if (shardLimitSetting === undefined) return
+      const key = shardLimitSetting.key
+      const boundaryCases = [
+        `${'a'.repeat(99)}\n\n${'b'.repeat(50)}`,
+        `${'a'.repeat(100)}\n\n${'b'.repeat(50)}`,
+        `${'a'.repeat(100)}\n${'b'.repeat(50)}`,
+        'Привет мир\n'.repeat(40),
+        '🚀🔥✨'.repeat(40),
+      ]
+      for (const text of boundaryCases) {
+        const shards = yield* program.split(text).pipe(within(cwd, { [key]: 100 }))
+        assert.strictEqual(shards.join(''), text)
+        for (const shard of shards) {
+          assert.isAtMost(Buffer.byteLength(shard, 'utf8'), 100)
+          assert.isFalse(hasLoneSurrogate(shard))
+        }
+      }
+      const tiny = yield* program.split('🚀🔥').pipe(within(cwd, { [key]: 2 }))
+      assert.deepStrictEqual(tiny, ['🚀', '🔥'])
+      for (const shard of tiny) assert.isFalse(hasLoneSurrogate(shard))
+    }),
+  )
+
+  it.effect('enforces UTF-8 byte ceiling, surrogate safety, and byte signals in finalize', () =>
+    Effect.gen(function* () {
+      assert.isDefined(totalLimitSetting)
+      if (totalLimitSetting === undefined) return
+      const key = totalLimitSetting.key
+      const seen: Array<Signal> = []
+      const presenter = new Presenter({
+        name: 'probe',
+        priority: 0,
+        skeleton: false,
+        auto: Effect.succeed(false),
+        observe: (signal) =>
+          Effect.sync(() => {
+            seen.push(signal)
+          }),
+        present: () => Effect.void,
+      })
+      const cases = ['a'.repeat(300), 'Привет мир\n'.repeat(30), '🚀🔥✨\n'.repeat(25)]
+      for (const text of cases) {
+        seen.length = 0
+        const finished = yield* program
+          .finalize(text)
+          .pipe(within(cwd, { [key]: 120 }), Effect.provideService(ActivePresenter, presenter))
+        assert.isAtMost(Buffer.byteLength(finished, 'utf8'), 120)
+        assert.isFalse(hasLoneSurrogate(finished))
+        const fault = seen.find((signal) => signal.kind === 'fault')
+        assert.isDefined(fault)
+        assert.isAbove(fault?.bytes ?? 0, 0)
+        assert.isAtLeast(fault?.bytes ?? 0, Buffer.byteLength(text, 'utf8') - 120)
+      }
+      const tinyFinished = yield* program.finalize('Привет мир'.repeat(10)).pipe(within(cwd, { [key]: 12 }))
+      assert.isAtMost(Buffer.byteLength(tinyFinished, 'utf8'), 12)
+      assert.isFalse(hasLoneSurrogate(tinyFinished))
+    }),
+  )
+
+  it.effect('keeps shards within default byte ceiling for ~500 KB Cyrillic and ASCII files and avoids tearing intact blocks', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        assert.isDefined(shardLimitSetting)
+        assert.isDefined(sourceLimitSetting)
+        assert.isDefined(workdirKey)
+        if (shardLimitSetting === undefined || sourceLimitSetting === undefined || workdirKey === undefined) return
+        const defaultShard = Number(shardLimitSetting.fallback)
+        const root = yield* scratch
+        const cyrillic = 'Привет мир, это длинная строка для проверки.\n'.repeat(6_200)
+        assert.isAbove(Buffer.byteLength(cyrillic, 'utf8'), 500_000)
+        const ascii = 'abcdefghijklmnopqrstuvwxyz0123456789abcdefghijkl\n'.repeat(10_500)
+        assert.isAbove(Buffer.byteLength(ascii, 'utf8'), 500_000)
+        yield* plant(root, {
+          'cyrillic.txt': cyrillic,
+          'ascii.txt': ascii,
+          'cy.md': fileToken('cyrillic.txt'),
+          'as.md': fileToken('ascii.txt'),
+        })
+        for (const [input, output] of [
+          ['cy.md', 'cy-out.md'],
+          ['as.md', 'as-out.md'],
+        ] as const) {
+          const outcome = yield* execute(
+            program,
+            new Request({
+              input,
+              output,
+              text: undefined,
+              settings: { [workdirKey]: root },
+              present: false,
+            }),
+          )
+          assert.strictEqual(outcome.report.outputs.length, 1)
+          for (const out of outcome.report.outputs) {
+            const disk = yield* Effect.promise(() => readFile(out.path, 'utf8'))
+            assert.isAtMost(Buffer.byteLength(disk, 'utf8'), defaultShard)
+            assert.isFalse(hasLoneSurrogate(disk))
+          }
+          assert.strictEqual(outcome.report.chunks.length, 1)
+        }
+
+        const small = 'line\n'.repeat(40)
+        const blockSource = new Source({ ...probeSource(small), attrs: [['path', 'note.txt']] })
+        const block = program.envelope(blockSource, yield* program.payload(blockSource, small))
+        const blockBytes = Buffer.byteLength(block, 'utf8')
+        const intro = 'intro '.repeat(10)
+        const doc = `${intro}\n\n${block}\n`
+        const limit = blockBytes + 20
+        const shards = yield* program.split(doc).pipe(within(cwd, { [shardLimitSetting.key]: limit }))
+        assert.strictEqual(shards.length, 2)
+        assert.isTrue(shards[1]?.includes(block) ?? false)
+        for (const shard of shards) {
+          assert.isAtMost(Buffer.byteLength(shard, 'utf8'), limit)
+        }
+      }),
+    ),
+  )
+
+  it.live('routes oversized shell stderr through the single-source byte quota', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        assert.isDefined(sourceLimitSetting)
+        assert.isDefined(shellBody)
+        assert.isDefined(workdirKey)
+        if (sourceLimitSetting === undefined || shellBody === undefined || workdirKey === undefined) return
+        const root = yield* scratch
+        const sample = shellBody.samples[0]
+        assert.isTrue(Predicate.isObject(sample))
+        if (!Predicate.isObject(sample)) return
+        const ast = cloneWith(sample, {
+          command: `node -e "process.stderr.write('ОШИБКА '.repeat(500)); process.stdout.write('ok\\n'); process.exit(1)"`,
+        })
+        const token = print(shellBody, encode(shellBody.codec, ast), program.fragments, {})
+        const outcome = yield* execute(
+          program,
+          new Request({
+            input: undefined,
+            output: undefined,
+            text: token,
+            settings: {
+              [workdirKey]: root,
+              [sourceLimitSetting.key]: 200,
+              ...shellSettings,
+            },
+            present: false,
+          }),
+        )
+        assert.strictEqual(outcome.report.diagnostics.length, 0)
+        assert.include(outcome.text, 'exit="1"')
+        const stderrMatch = /\bstderr="([^"]*)"/.exec(outcome.text)
+        assert.isNotNull(stderrMatch, 'expected truncated stderr attribute')
+        const stderrAttr = stderrMatch?.[1] ?? ''
+        assert.include(stderrAttr, 'ОШИБКА')
+        assert.include(stderrAttr, 'chars hidden')
+        assert.isAtMost(Buffer.byteLength(stderrAttr, 'utf8'), 200)
+        assert.isFalse(hasLoneSurrogate(outcome.text))
+      }),
+    ),
   )
 })

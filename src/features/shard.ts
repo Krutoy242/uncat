@@ -5,37 +5,53 @@
  */
 import { extname } from 'node:path'
 import { Effect, Schema } from 'effect'
-import { Lines } from '../program/engine.ts'
+import { Lines, utf8FirstStep, utf8PrefixEnd } from '../program/engine.ts'
 import { value } from '../program/model.ts'
 import { Feature, Program, defineFeature } from '../program/program.ts'
 
 const limit = value({
   key: 'shardLimit',
-  description: 'Characters per output file before it is split into numbered shards',
-  placeholder: '<chars>',
+  description: 'UTF-8 bytes per output file before it is split into numbered shards',
+  placeholder: '<bytes>',
   codec: Schema.NumberFromString.check(Schema.isInt(), Schema.isGreaterThan(0)),
   fallback: 350_000,
 })
 
-const cuts = (program: Program, text: string): ReadonlyArray<number> => {
+const chunkSpans = (program: Program, text: string): ReadonlyArray<readonly [number, number]> => {
   const lines = new Lines(text)
-  return program.chunks(text).map((chunk) => lines.start(chunk.from.line) + chunk.from.column - 1)
+  return program.chunks(text).map(
+    (chunk) =>
+      [lines.start(chunk.from.line) + chunk.from.column - 1, lines.start(chunk.to.line) + chunk.to.column] as const,
+  )
 }
 
 const split = (program: Program, text: string, max: number): ReadonlyArray<string> => {
   const shards: Array<string> = []
   let rest = text
-  while (rest.length > max) {
-    const block = cuts(program, rest)
-      .filter((offset) => offset > max / 2 && offset <= max)
+  while (Buffer.byteLength(rest, 'utf8') > max) {
+    const cap = utf8PrefixEnd(rest, max)
+    const minCut = utf8PrefixEnd(rest, Math.floor(max / 2))
+    const spans = chunkSpans(program, rest)
+    const block = spans
+      .map(([start]) => start)
+      .filter((offset) => offset > minCut && offset <= cap)
       .at(-1)
-    const paragraph = rest.lastIndexOf('\n\n', max)
-    const line = rest.lastIndexOf('\n', max)
-    const cut = block ?? (paragraph > max / 2 ? paragraph + 2 : line > max / 2 ? line + 1 : max)
+    const intactStraddler =
+      block ??
+      spans
+        .filter(
+          ([start, end]) =>
+            start > 0 && start <= cap && end > cap && Buffer.byteLength(rest.slice(start, end), 'utf8') <= max,
+        )
+        .at(-1)?.[0]
+    const paragraph = cap >= 2 ? rest.lastIndexOf('\n\n', cap - 2) : -1
+    const line = cap >= 1 ? rest.lastIndexOf('\n', cap - 1) : -1
+    const chosen = intactStraddler ?? (paragraph > minCut ? paragraph + 2 : line > minCut ? line + 1 : cap)
+    const cut = Math.max(utf8FirstStep(rest), chosen)
     shards.push(rest.slice(0, cut))
     rest = rest.slice(cut)
   }
-  return [...shards, rest]
+  return rest === '' && shards.length > 0 ? shards : [...shards, rest]
 }
 
 const numbered = (target: string, index: number, total: number): string => {

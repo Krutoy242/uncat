@@ -58,7 +58,7 @@ cd; echo @@dir/inside.txt | uncat # hello ~
   - accounting for already expanded blocks in the input
 - **Shell Environment**: child subshell in parent `cwd`, timeout (`--timeout`), metadata recording (execution time, `stderr`, exit code, modified `cwd`); `--no-shell` disables execution.
 - **Quotas and Slicing** (all limits are configurable):
-  - **Single-source limit (~350 KB, `--source-limit`)**: middle truncation of an individual file's own payload (excluding recursive children) with a hidden char count indicator
+  - **Single-source limit (~340 KB, `--source-limit`)**: middle truncation of an individual file's own payload (excluding recursive children) with a hidden char count indicator
   - **Output shard limit (~350 KB, `--shard-limit`)**: splits final result into `name_{01,02,...}.ext` files when writing to disk
   - **Total output limit (~2 MB, `--total-limit`)**: cap on the entire expanded output
 - **Execution**: asynchronous parallel pipeline; ordered side effects (shell) run sequentially.

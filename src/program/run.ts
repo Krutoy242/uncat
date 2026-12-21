@@ -150,7 +150,7 @@ export const run: (program: Program, request: Request) => Effect.Effect<Outcome,
           parent: '',
           label: input.target ?? 'stdout',
           depth: 0,
-          bytes: input.text.length,
+          bytes: Buffer.byteLength(input.text, 'utf8'),
           detail: '',
         }),
       )
