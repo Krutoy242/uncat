@@ -1,16 +1,30 @@
 /*
- * Aggressive expansion prefix that treats sigil-free path mentions inside the
- * targeted source, bare or in code, as tentative inclusions of real files.
+ * Aggressive expansion prefix and root flag that treats sigil-free path
+ * mentions inside the targeted source, bare or in code, as tentative
+ * inclusions of real files.
  */
 import { Context, Effect, Schema, SchemaGetter } from 'effect'
-import { Fragment, Hit, Scanner, Span } from '../program/model.ts'
+import { Fragment, Hit, Scanner, Span, count } from '../program/model.ts'
 import { Feature, defineFeature, owns } from '../program/program.ts'
 
 const NAME = 'aggressive'
 
-const Reach = Context.Reference<'off' | 'once' | 'deep'>('uncat/aggressive/Reach', {
-  defaultValue: () => 'off',
+const aggressive = count({
+  key: NAME,
+  alias: 'A',
+  description: 'Aggressively expand bare or inline-code paths in root input; repeat (-AA) for the whole subtree',
 })
+
+const Reach = Context.Reference<'off' | 'once' | 'deep' | undefined>('uncat/aggressive/Reach', {
+  defaultValue: () => undefined,
+})
+
+const reachFromLevel = (level: number): 'off' | 'once' | 'deep' =>
+  level <= 0 ? 'off' : level === 1 ? 'once' : 'deep'
+
+const effectiveReach: Effect.Effect<'off' | 'once' | 'deep'> = Effect.flatMap(Reach, (reach) =>
+  reach !== undefined ? Effect.succeed(reach) : Effect.map(aggressive.read, reachFromLevel),
+)
 
 class ReachMark extends Schema.Class<ReachMark>('uncat/aggressive/ReachMark')({ deep: Schema.Boolean }) {}
 
@@ -57,7 +71,7 @@ const syntaxCodec = Schema.String.pipe(
 )
 
 const scan = (text: string): Effect.Effect<ReadonlyArray<Hit>> =>
-  Effect.map(Reach, (reach) =>
+  Effect.map(effectiveReach, (reach) =>
     reach === 'off'
       ? []
       : [...text.matchAll(SCAN)].map((match) => {
@@ -76,6 +90,7 @@ export const feature: Feature = defineFeature({
   requires: ['file', 'scope'],
   syntaxCodec,
   refine: (self, base) => ({
+    settings: [...base.settings, aggressive],
     fragments: [
       ...base.fragments,
       new Fragment({
@@ -96,7 +111,7 @@ export const feature: Feature = defineFeature({
         priority: 0,
         tentative: true,
         codec: syntaxCodec,
-        description: 'Bare or inline-code path inside a @+ source',
+        description: 'Bare or inline-code path inside a @+ source or under -A',
         samples: [
           new BareToken({ path: 'path/file.ts', quoted: false }),
           new BareToken({ path: 'path/file.ts', quoted: true }),
@@ -108,11 +123,15 @@ export const feature: Feature = defineFeature({
       const inner = base.nest(node, source)
       const mark = node.meta.marks[NAME]
       return (effect) =>
-        Effect.flatMap(Reach, (reach) =>
+        Effect.flatMap(effectiveReach, (reach) =>
           Effect.provideService(
             inner(effect),
             Reach,
-            mark !== undefined ? (decodeMark(mark).deep ? 'deep' : 'once') : reach === 'deep' ? 'deep' : 'off',
+            reach === 'deep' || (mark !== undefined && decodeMark(mark).deep)
+              ? 'deep'
+              : mark !== undefined
+                ? 'once'
+                : 'off',
           ),
         )
     },

@@ -26,7 +26,7 @@ npm i -g uncat      # zero runtime dependencies, Node.js 26+
 - `@:clipboard` — System clipboard content
 - `` !`ls -la` ``, ``` !`` echo `date` `` ``` — Shell command output
 - `file:///path/to/file.ts#L1-5` — Bare file URI with optional line anchor
-- `path/file.ts`, `` `path/file.ts` `` — Bare or inline-code path inside a @+ source
+- `path/file.ts`, `` `path/file.ts` `` — Bare or inline-code path inside a @+ source or under -A
 - `@file.txt:5`, `@file.txt:1-5`, `@file.txt:-5` — Single line, line range, tail slice, or #L anchor
 - `@@file.txt`, `` !!`ls -la` `` — Raw string interpolation without wrapper tag
 - `@=file.txt`, `@@=file.txt` — Direct inclusion without recursive expansion
@@ -87,6 +87,7 @@ uncat file.txt file-uncat.txt # → file-uncat.txt
 uncat -C ../repo prompt.md    # run as if started in ../repo
 uncat huge.log                # → huge_{01,02,...}.log (sliced by 350 KB)
 echo @file.txt | uncat        # → stdout
+echo 'see a.txt' | uncat -A   # → aggressively expand bare paths in piped input
 ```
 
 **Interface**
@@ -94,6 +95,7 @@ echo @file.txt | uncat        # → stdout
 - Full feature parity between CLI and API
 - Binary assets (`-a` / `--assets`): symlink supported images and documents (`jpg`, `jpeg`, `png`, `webp`, `gif`, `bmp`, `pdf`, `docx`, `xlsx`, `pptx`) alongside the output bundle as `<stem>_<file>` and emit `<asset path="..." file="..." bytes="..." />`
 - File manager reveal (`-r` / `--reveal`): open the native file browser with written bundle shards and asset symlinks selected
+- Aggressive mode (`-A` / `--aggressive`, `-AA`): expand bare or inline-code relative paths directly in root input (including stdin pipes, without needing a temporary `@+` wrapper file; repeat `-AA` to keep expanding through nested prose subtrees, while absolute and `~` paths remain ignored under tentative resolution)
 - Ghost mode (`-g`): print the expansion skeleton instead of payloads; your own text stays verbatim, included sources show line/char counts (raw tokens are shown hoisted with their counts, although the real output interpolates them inline). Repeat the flag (`-gg`, `-ggg`) to reveal prose one level deeper. The full expansion is still written when an output file is targeted.
 - Output modes (`--mode`): HUD (for users), ghost (`-g`), raw (`stdin`/`stdout` pipe), JSON (for AI agents) — chosen automatically from the terminal and flags
 - Non-piped output provides meta information like total size, total line/char count, from-to line/char positions of every located block

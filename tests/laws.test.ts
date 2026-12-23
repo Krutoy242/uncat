@@ -91,6 +91,26 @@ const armingMarks = (scanner: (typeof program.scanners)[number]): Readonly<Recor
   return undefined
 }
 
+const oneShotArmingMarks = (
+  scanner: (typeof program.scanners)[number],
+): Readonly<Record<string, string>> | undefined => {
+  if (!scanner.tentative) return undefined
+  const sample = scanner.samples[0]
+  if (sample === undefined) return undefined
+  const token = encode(scanner.codec, sample)
+  for (const fragment of program.fragments) {
+    for (const s of sigilsFor(fragment).flatMap((sigil) => fragment.samples(sigil))) {
+      const mark = encode(fragment.codec, s)
+      const parentNest = program.nest(dummyNode({ [fragment.feature]: mark }), dummySource)
+      const childNest = program.nest(dummyNode({}), dummySource)
+      const parentHits = Effect.runSync(Effect.map(scanner.scan(token), (h) => h.length).pipe(parentNest))
+      const childHits = Effect.runSync(Effect.map(scanner.scan(token), (h) => h.length).pipe(childNest, parentNest))
+      if (parentHits > 0 && childHits === 0) return { [fragment.feature]: mark }
+    }
+  }
+  return undefined
+}
+
 const armed =
   (scanner: (typeof program.scanners)[number]): (<A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>) => {
     const marks = armingMarks(scanner)
@@ -1468,7 +1488,11 @@ describe('expansion over a scratch project', () => {
     ),
   )
 
-  for (const setting of program.settings.filter((s) => s.kind === 'count')) {
+  const skeletonCountSettings = program.settings.filter(
+    (s) => s.kind === 'count' && program.presenters.some((p) => p.skeleton && p.name === s.key),
+  )
+
+  for (const setting of skeletonCountSettings) {
     it.live(`raising ${setting.key} never hides prose that a lower level showed`, () =>
       scenario(
         ({ root, text, planted }) =>
@@ -1596,6 +1620,137 @@ describe('expansion over a scratch project', () => {
       }),
     ),
   )
+
+  for (const scanner of program.scanners.filter((s) => s.tentative)) {
+    it.live(`${scanner.feature} root setting arms depth-0 pipe/text expansion monotonically across API and CLI`, () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sample = scanner.samples[0]
+          assert.isDefined(sample)
+          if (sample === undefined) return
+          const fileBody = fileBodies[0]
+          assert.isDefined(fileBody)
+          if (fileBody === undefined) return
+          const token = encode(scanner.codec, sample)
+          const rel = pathsIn({ ast: sample, token })[0]
+          assert.isDefined(rel)
+          if (rel === undefined) return
+          const armingSetting = program.settings.find(
+            (s) =>
+              s.kind === 'count' &&
+              Effect.runSync(scanner.scan(token).pipe(within(cwd, { [s.key]: 1 }))).length > 0,
+          )
+          assert.isDefined(armingSetting, `no count setting arms tentative scanner ${scanner.feature}`)
+          if (armingSetting === undefined) return
+
+          const root = yield* scratch
+          const childPath = 'nested-child.md'
+          const grandPath = 'nested-grand.md'
+          const childToken = token.replace(rel, childPath)
+          const grandToken = token.replace(rel, grandPath)
+          yield* plant(root, {
+            [childPath]: `child sees ${grandToken}\n`,
+            [grandPath]: `grand sees ${token}\n`,
+            [rel]: 'leaf_payload\n',
+          })
+
+          const off = yield* expandText(`root ${token}\n`).pipe(within(root, { [armingSetting.key]: 0 }))
+          assert.notInclude(off, 'leaf_payload')
+
+          for (const variant of scanner.samples) {
+            const variantToken = encode(scanner.codec, variant)
+            const variantOut = yield* expandText(`root ${variantToken}\n`).pipe(within(root, { [armingSetting.key]: 1 }))
+            assert.include(variantOut, 'leaf_payload')
+          }
+
+          const onceNested = yield* expandText(`root ${childToken}\n`).pipe(within(root, { [armingSetting.key]: 1 }))
+          assert.include(onceNested, 'child sees')
+          assert.notInclude(onceNested, 'grand sees')
+          assert.notInclude(onceNested, 'leaf_payload')
+
+          const deepNested = yield* expandText(`root ${childToken}\n`).pipe(within(root, { [armingSetting.key]: 2 }))
+          assert.include(deepNested, 'leaf_payload')
+
+          const onceMarks = oneShotArmingMarks(scanner)
+          const parentSample = fileBody.samples[0]
+          assert.isDefined(onceMarks)
+          assert.isDefined(parentSample)
+          if (onceMarks !== undefined && parentSample !== undefined) {
+            const plainParent = print(fileBody, encode(fileBody.codec, parentSample), program.fragments, {})
+            const parentRel = pathsIn({ ast: parentSample, token: plainParent })[0]
+            assert.isDefined(parentRel)
+            const armedChild = print(fileBody, encode(fileBody.codec, parentSample), program.fragments, onceMarks).replace(
+              parentRel ?? '',
+              childPath,
+            )
+            const baselineOnce = yield* expandText(`root ${armedChild}\n`).pipe(within(root, { [armingSetting.key]: 0 }))
+            assert.include(baselineOnce, 'grand sees')
+            assert.notInclude(baselineOnce, 'leaf_payload')
+            const deepAcrossOnce = yield* expandText(`root ${armedChild}\n`).pipe(within(root, { [armingSetting.key]: 2 }))
+            assert.include(deepAcrossOnce, 'leaf_payload')
+          }
+
+          const workdirSetting = program.settings.find((s) => s.kind === 'value' && s.fallback === '')
+          assert.isDefined(workdirSetting)
+          if (workdirSetting !== undefined) {
+            yield* plant(root, { 'sub/prompt.md': `sub sees ${token}\n` })
+            const scopedMiss = yield* execute(
+              program,
+              new Request({
+                input: 'sub/prompt.md',
+                output: 'sub/out-miss.md',
+                text: undefined,
+                settings: { [workdirSetting.key]: root, [armingSetting.key]: true },
+                present: false,
+              }),
+            )
+            assert.notInclude(scopedMiss.text, 'leaf_payload')
+
+            yield* plant(root, { [`sub/${rel}`]: 'scoped_payload\n' })
+            const scopedHit = yield* execute(
+              program,
+              new Request({
+                input: 'sub/prompt.md',
+                output: 'sub/out-hit.md',
+                text: undefined,
+                settings: { [workdirSetting.key]: root, [armingSetting.key]: true },
+                present: false,
+              }),
+            )
+            assert.include(scopedHit.text, 'scoped_payload')
+            assert.notInclude(scopedHit.text, 'leaf_payload')
+          }
+
+          const onceFlag = armingSetting.alias !== '' ? `-${armingSetting.alias}` : `--${armingSetting.key}`
+          const deepFlags =
+            armingSetting.alias !== ''
+              ? [`-${armingSetting.alias}${armingSetting.alias}`]
+              : [`--${armingSetting.key}`, `--${armingSetting.key}`]
+          const cliArgs = [
+            '--import',
+            pathToFileURL(resolve(cwd, 'build/register.ts')).href,
+            resolve(cwd, 'src/cli.ts'),
+          ]
+          const cliOnce = yield* Effect.promise(() =>
+            spawn(execPath, [...cliArgs, onceFlag], { stdin: { string: `root ${token}\n` }, cwd: root }),
+          )
+          assert.include(cliOnce.stdout, 'leaf_payload')
+
+          const cliOnceNested = yield* Effect.promise(() =>
+            spawn(execPath, [...cliArgs, onceFlag], { stdin: { string: `root ${childToken}\n` }, cwd: root }),
+          )
+          assert.include(cliOnceNested.stdout, 'child sees')
+          assert.notInclude(cliOnceNested.stdout, 'grand sees')
+          assert.notInclude(cliOnceNested.stdout, 'leaf_payload')
+
+          const cliDeep = yield* Effect.promise(() =>
+            spawn(execPath, [...cliArgs, ...deepFlags], { stdin: { string: `root ${childToken}\n` }, cwd: root }),
+          )
+          assert.include(cliDeep.stdout, 'leaf_payload')
+        }),
+      ),
+    )
+  }
 
   assert.isTrue(program.bodies.length > 0)
 })
@@ -2628,7 +2783,9 @@ describe('diagnostic metadata, directory URIs, and ghost stderr scrubbing', () =
         assert.include(outcome.skeleton, 'stderr-lines="1"')
         assert.include(outcome.skeleton, 'stderr-chars="18"')
 
-        const ghostKey = program.settings.find((s) => s.kind === 'count')?.key
+        const ghostKey = program.settings.find(
+          (s) => s.kind === 'count' && program.presenters.some((p) => p.skeleton && p.name === s.key),
+        )?.key
         if (ghostKey !== undefined) {
           const deeper = yield* execute(
             program,
@@ -3789,7 +3946,9 @@ describe('byte quota ceilings and sharding', () => {
         assert.include(single.text, '</file>')
         assert.include(single.text, 'output capped:')
 
-        const ghostKey = program.settings.find((s) => s.kind === 'count')?.key
+        const ghostKey = program.settings.find(
+          (s) => s.kind === 'count' && program.presenters.some((p) => p.skeleton && p.name === s.key),
+        )?.key
         yield* plant(root, { 'big.txt': 'Z'.repeat(5_000) })
         const warned = yield* execute(
           program,
