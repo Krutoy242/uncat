@@ -7,7 +7,7 @@ import { platform } from 'node:process'
 import { Effect, Schema, SchemaGetter } from 'effect'
 import { Ambient } from '../kernel/index.ts'
 import { Body, Fault, Source, identityOf } from '../program/model.ts'
-import { Feature, defineFeature, owns, whole } from '../program/program.ts'
+import { Feature, defineFeature, owns, resolved, whole } from '../program/program.ts'
 
 const NAME = 'clipboard'
 
@@ -75,7 +75,7 @@ export const feature: Feature = defineFeature({
                 hint: problems[0] ?? 'install a paste utility',
               })
             }
-            return [
+            return resolved(
               new Source({
                 tag: 'clipboard',
                 attrs: [['from', 'system']],
@@ -86,7 +86,7 @@ export const feature: Feature = defineFeature({
                 text: result.stdout,
                 extent: whole,
               }),
-            ]
+            )
           })
         : base.interpret(node),
   }),

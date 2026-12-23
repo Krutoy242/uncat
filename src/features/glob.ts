@@ -6,26 +6,42 @@
  */
 import { Dirent, readdir } from 'node:fs'
 import { readdir as list, readFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { performance } from 'node:perf_hooks'
+import { platform } from 'node:process'
 import { Context, Effect, Layer, Predicate, Schema, SchemaGetter } from 'effect'
 import ignore from 'ignore'
 import { glob } from 'tinyglobby'
 import { Ambient } from '../kernel/index.ts'
-import { Body, Fault, quoted, WalkOptions, WalkResult } from '../program/model.ts'
-import { Feature, defineFeature, owns, requirePort } from '../program/program.ts'
+import { Body, Fault, quoted, Resolution, Source, WalkOptions, WalkResult } from '../program/model.ts'
+import { Feature, Program, defineFeature, owns, requirePort } from '../program/program.ts'
 
 const NAME = 'glob'
 
-const CHAR = String.raw`[\p{L}\p{N}_~+%@*?\[\]-]`
+const PLAIN = String.raw`[\p{L}\p{N}_~+%@*?-]`
 
-const ATOM = String.raw`(?:${CHAR}|\{[^{}\s]*\}|\.(?=[\p{L}\p{N}_~+%@*?\[{./-])|/(?=[\p{L}\p{N}_~+%@*?\[{.-]))`
+const CLASS = String.raw`\[[^\]\s/\\]+\]`
 
-const PATTERN = String.raw`(?!\[)(?=(?:[A-Za-z]:(?=[\\/]))?${ATOM}*?[*?{\[])(?:[A-Za-z]:(?=[\\/]))?${ATOM}+`
+const BRACE = String.raw`\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}`
+
+const DOT = String.raw`(?:\.\.(?=[/\\])|\.(?=[\p{L}\p{N}_~+%@*?\[{/\\-]))`
+
+const SLASH = String.raw`[/\\](?=[\p{L}\p{N}_~+%@*?\[{.-])`
+
+const ATOM = String.raw`(?:${PLAIN}|${CLASS}|${BRACE}|${DOT}|${SLASH})`
+
+const GLOB_HEAD = String.raw`(?:[A-Za-z]:(?=[\\/]))?`
+
+const PATTERN = String.raw`(?!\[)(?:(?=${GLOB_HEAD}${ATOM}*?(?:[*?]|${BRACE}))|(?=${GLOB_HEAD}${ATOM}*?${CLASS})(?=${GLOB_HEAD}${ATOM}*?(?:${DOT}|${SLASH})))${GLOB_HEAD}${ATOM}+`
+
+const HAS_GLOB = /[*?]|\[[^\]/\\]+\]|\{[^{}]*(?:,|\.\.)[^{}]*\}/
 
 const LIMIT = 5_000
 
 const DRIVE = /^[A-Za-z]:[\\/]/
+
+const UNC = /^\/\/[^/]+\/[^/]+(?:\/|$)/
 
 const HARD: ReadonlySet<string> = new Set(['.git', 'node_modules'])
 
@@ -274,17 +290,125 @@ class GlobPort extends Context.Service<GlobPort>()('uncat/glob/GlobPort', {
 
 const anchored = (pattern: string): boolean => pattern.startsWith('./')
 
+const expandHome = (path: string): string =>
+  path === '~' || path.startsWith('~/') || path.startsWith('~\\') ? join(homedir(), path.slice(1)) : path
+
+const shownOf = (root: string, file: string): string => {
+  if (!isInside(root, file)) return file.split(sep).join('/')
+  const rel = relative(root, file)
+  return (rel === '' ? '.' : rel).split(sep).join('/')
+}
+
+const extractRoot = (root: string, tail: string): readonly [string, string] => {
+  const normalized = tail.replace(/^\/+/, '')
+  if (normalized === '') return [root, '**/*']
+  const segments = normalized.split('/')
+  let cut = 0
+  while (cut < segments.length - 1) {
+    const seg = segments[cut] ?? ''
+    if (seg === '' || seg === '.' || seg === '..' || seg.includes('\\') || HARD.has(seg) || HAS_GLOB.test(seg)) break
+    cut += 1
+  }
+  const prefix = segments.slice(0, cut).join('/')
+  const rest = segments.slice(cut).join('/')
+  return [prefix === '' ? root : `${root}${prefix}`, rest === '' ? '**/*' : rest]
+}
+
 const splitAbsolute = (pattern: string): readonly [string, string] | undefined => {
+  const unc = UNC.exec(pattern)
+  if (unc !== null) {
+    const share = unc[0].endsWith('/') ? unc[0] : `${unc[0]}/`
+    return extractRoot(share, pattern.slice(unc[0].length))
+  }
   if (DRIVE.test(pattern)) {
-    const tail = pattern.slice(3).replaceAll('\\', '/').replace(/^\/+/, '')
-    return [`${pattern.slice(0, 2)}/`, tail === '' ? '**/*' : tail]
+    return extractRoot(`${pattern.slice(0, 2)}/`, pattern.slice(3).replaceAll('\\', '/'))
   }
   if (isAbsolute(pattern)) {
-    const tail = pattern.replace(/^\/+/, '')
-    return ['/', tail === '' ? '**/*' : tail]
+    return extractRoot('/', pattern)
   }
   return undefined
 }
+
+const expandGlob = Effect.fnUntraced(function* (
+  self: Program,
+  rawPattern: string,
+): Effect.fn.Return<ReadonlyArray<Source>, Fault> {
+  const frame = yield* Ambient.Current
+  const expanded = expandHome(rawPattern)
+  const pattern = platform === 'win32' || DRIVE.test(expanded) ? expanded.replaceAll('\\', '/') : expanded
+  const absolute = splitAbsolute(pattern)
+  const options = new WalkOptions({
+    limit: LIMIT + 1,
+    maxDirs: 5_000,
+    maxEntries: 50_000,
+    timeoutMs: 5_000,
+    breadthFirst: false,
+    respect: !anchored(pattern) && absolute === undefined,
+  })
+  let result: WalkResult | undefined
+  if (absolute === undefined && frame.scope !== frame.root) {
+    result = yield* self.walk(pattern, frame.scope, options)
+  }
+  if (result === undefined || (result.files.length === 0 && !result.truncated)) {
+    const [walkCwd, walkPattern] = absolute ?? [frame.root, pattern]
+    result = yield* self.walk(walkPattern, walkCwd, options)
+  }
+  if (result.truncated || result.files.length > LIMIT) {
+    return yield* new Fault({
+      code: 'too-many',
+      message:
+        result.files.length > LIMIT
+          ? `${rawPattern} matched more than ${LIMIT} files`
+          : `${rawPattern} exceeded the traversal budget`,
+      subject: rawPattern,
+      hint: result.files.length > LIMIT ? `narrow it below ${LIMIT} files` : 'narrow the pattern or the directory it walks',
+    })
+  }
+  if (result.files.length === 0) {
+    return yield* new Fault({
+      code: 'no-match',
+      message: `${rawPattern} matched no files`,
+      subject: rawPattern,
+      hint: 'check the pattern or your ignore rules',
+      miss: true,
+    })
+  }
+  const opened = yield* Effect.forEach(
+    result.files,
+    (file) => {
+      const full = resolve(file)
+      const shown = shownOf(frame.root, full)
+      return self.open(full).pipe(
+        Effect.map((source) => [new Source({ ...source, label: shown })] as const),
+        Effect.catch((raw) => {
+          const fault =
+            shown === full
+              ? raw
+              : new Fault({
+                  ...raw,
+                  subject: raw.subject === full ? shown : raw.subject.replaceAll(full, shown),
+                  message: raw.message.replaceAll(full, shown),
+                })
+          return Effect.flatMap(self.onGlobFault(fault), (decision) =>
+            decision === 'skip' ? Effect.succeed([] as const) : Effect.fail(fault),
+          )
+        }),
+      )
+    },
+    { concurrency: 16 },
+  )
+  const kept = opened.flat()
+  if (kept.length === 0) {
+    return yield* new Fault({
+      code: 'no-match',
+      message: `${rawPattern} matched no supported files`,
+      subject: rawPattern,
+      hint: 'check the pattern or your ignore rules',
+      miss: true,
+    })
+  }
+  return kept
+})
 
 export const feature: Feature = defineFeature({
   name: NAME,
@@ -298,11 +422,11 @@ export const feature: Feature = defineFeature({
         feature: NAME,
         sigil: '@',
         pattern: PATTERN,
-        accepts: ['lead', 'prefix'],
+        accepts: ['lead', 'prefix', 'suffix'],
         priority: 15,
         label: quoted,
         codec: syntaxCodec,
-        description: 'Glob respecting .gitignore (anchored ./ skips ignore)',
+        description: 'Glob respecting .gitignore (./ and absolute paths skip ignore)',
         samples: [new GlobToken({ pattern: 'path/**/*' }), new GlobToken({ pattern: './*' })],
       }),
     ],
@@ -312,75 +436,16 @@ export const feature: Feature = defineFeature({
         const port = yield* requirePort(GlobPort)
         return yield* port.walk(pattern, cwd, frame.root, options)
       }),
+    openTarget: Effect.fnUntraced(function* (target: string): Effect.fn.Return<ReadonlyArray<Source>, Fault> {
+      if (!HAS_GLOB.test(target)) return yield* base.openTarget(target)
+      const literal = yield* self.locate(target)
+      if (literal !== undefined) return yield* base.openTarget(target)
+      return yield* expandGlob(self, target)
+    }),
     interpret: (node) => {
       const token = node.payload
       return owns(NAME)(node) && Schema.is(GlobToken)(token)
-        ? Effect.gen(function* () {
-            const frame = yield* Ambient.Current
-            const { pattern } = token
-            const options = new WalkOptions({
-              limit: LIMIT + 1,
-              maxDirs: 5_000,
-              maxEntries: 50_000,
-              timeoutMs: 5_000,
-              breadthFirst: false,
-              respect: !anchored(pattern),
-            })
-            const absolute = splitAbsolute(pattern)
-            let result: WalkResult | undefined
-            if (absolute === undefined && frame.scope !== frame.root) {
-              result = yield* self.walk(pattern, frame.scope, options)
-            }
-            if (result === undefined || (result.files.length === 0 && !result.truncated)) {
-              const [walkCwd, walkPattern] = absolute ?? [frame.root, pattern]
-              result = yield* self.walk(walkPattern, walkCwd, options)
-            }
-            if (result.truncated || result.files.length > LIMIT) {
-              return yield* new Fault({
-                code: 'too-many',
-                message:
-                  result.files.length > LIMIT
-                    ? `${pattern} matched more than ${LIMIT} files`
-                    : `${pattern} exceeded the traversal budget`,
-                subject: pattern,
-                hint:
-                  result.files.length > LIMIT
-                    ? `narrow it below ${LIMIT} files`
-                    : 'narrow the pattern or the directory it walks',
-              })
-            }
-            if (result.files.length === 0) {
-              return yield* new Fault({
-                code: 'no-match',
-                message: `${pattern} matched no files`,
-                subject: pattern,
-                hint: 'check the pattern or your ignore rules',
-              })
-            }
-            const opened = yield* Effect.forEach(
-              result.files,
-              (file) =>
-                self.open(resolve(file)).pipe(
-                  Effect.map((source) => [source] as const),
-                  Effect.catch((fault) =>
-                    Effect.flatMap(self.onGlobFault(fault), (decision) =>
-                      decision === 'skip' ? Effect.succeed([] as const) : Effect.fail(fault),
-                    ),
-                  ),
-                ),
-              { concurrency: 16 },
-            )
-            const kept = opened.flat()
-            if (kept.length === 0) {
-              return yield* new Fault({
-                code: 'no-match',
-                message: `${pattern} matched no supported files`,
-                subject: pattern,
-                hint: 'check the pattern or your ignore rules',
-              })
-            }
-            return kept
-          })
+        ? Effect.map(self.openTarget(token.pattern), (sources) => new Resolution({ sources }))
         : base.interpret(node)
     },
   }),

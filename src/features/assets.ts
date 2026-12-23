@@ -6,7 +6,7 @@
 import { lstat, realpath, stat, symlink, unlink } from 'node:fs/promises'
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path'
 import { platform } from 'node:process'
-import { Context, Effect, Exit, Layer } from 'effect'
+import { Context, Effect, Exit, Layer, Predicate } from 'effect'
 import * as mr from 'multi-integer-range'
 import { Ambient } from '../kernel/index.ts'
 import { merge, visit } from '../program/engine.ts'
@@ -48,7 +48,7 @@ const AssetContext: Context.Reference<ReadonlyMap<string, AssetFile>> = Context.
 })
 
 const errorCodeOf = (cause: unknown): string =>
-  typeof cause === 'object' && cause !== null && 'code' in cause && typeof cause.code === 'string' ? cause.code : ''
+  Predicate.isObject(cause) && Predicate.hasProperty(cause, 'code') && Predicate.isString(cause.code) ? cause.code : ''
 
 const failure = (code: string, subject: string, message: string, hint: string): Fault =>
   new Fault({ code, message, subject, hint })
@@ -156,18 +156,18 @@ export const feature: Feature = defineFeature({
   refine: (self, base) => ({
     layers: [...base.layers, AssetPort.layer],
     settings: [...base.settings, assets, materialize],
-    beforeRun: (target) =>
-      Effect.gen(function* () {
-        yield* base.beforeRun(target)
-        if ((yield* assets.read) && (yield* materialize.read) && target === undefined) {
-          yield* failure(
-            'assets-require-output',
-            '',
-            '--assets requires an output file path',
-            'pass an input file or an explicit output path instead of stdout',
-          )
-        }
-      }),
+    beforeRun: Effect.fnUntraced(function* (target: string | undefined): Effect.fn.Return<void, Fault> {
+      yield* base.beforeRun(target)
+      if ((yield* assets.read) && (yield* materialize.read) && target === undefined) {
+        return yield* failure(
+          'assets-require-output',
+          '',
+          '--assets requires an output file path',
+          'pass an input file or an explicit output path instead of stdout',
+        )
+      }
+      return undefined
+    }),
     open: (path) =>
       Effect.gen(function* () {
         if (!(yield* assets.read)) return yield* base.open(path)
@@ -193,18 +193,18 @@ export const feature: Feature = defineFeature({
           extent: whole,
         })
       }),
-    validate: (node, source, requested) =>
-      Effect.gen(function* () {
-        yield* base.validate(node, source, requested)
-        if (source.tag === 'asset' && !mr.equals(requested, whole)) {
-          yield* failure(
-            'asset-slice',
-            source.label,
-            `cannot slice binary asset ${source.label}`,
-            'remove line ranges or #L anchors from binary asset tokens',
-          )
-        }
-      }),
+    validate: Effect.fnUntraced(function* (node, source, requested): Effect.fn.Return<void, Fault> {
+      yield* base.validate(node, source, requested)
+      if (source.tag === 'asset' && !mr.equals(requested, whole)) {
+        return yield* failure(
+          'asset-slice',
+          source.label,
+          `cannot slice binary asset ${source.label}`,
+          'remove line ranges or #L anchors from binary asset tokens',
+        )
+      }
+      return undefined
+    }),
     onGlobFault: (fault) =>
       Effect.flatMap(base.onGlobFault(fault), (decision) =>
         decision === 'skip'

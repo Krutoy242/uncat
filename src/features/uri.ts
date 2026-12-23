@@ -9,7 +9,7 @@ import { LinkifyIt } from 'linkify-it'
 import * as mr from 'multi-integer-range'
 import { lineFragment } from '../program/grammar.ts'
 import { Fault, Hit, Scanner, Span } from '../program/model.ts'
-import { Feature, defineFeature, owns, requirePort } from '../program/program.ts'
+import { Feature, defineFeature, owns, requirePort, resolved } from '../program/program.ts'
 
 const NAME = 'uri'
 
@@ -118,7 +118,7 @@ export const feature: Feature = defineFeature({
                   hint: cause instanceof Error ? cause.message : String(cause),
                 }),
             }),
-            (path) => Effect.map(token.path.endsWith('/') ? self.openDir(path) : self.open(path), (source) => [source]),
+            (path) => Effect.map(token.path.endsWith('/') ? self.openDir(path) : self.open(path), resolved),
           )
         : base.interpret(node)
     },

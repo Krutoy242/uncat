@@ -13,7 +13,7 @@ import { Context, Effect, Layer, Predicate, Schema, SchemaGetter } from 'effect'
 import { Ambient } from '../kernel/index.ts'
 import { maxBacktickRun } from '../program/grammar.ts'
 import { Body, Fault, Source, Spawned, flag, value, verbatim } from '../program/model.ts'
-import { Feature, defineFeature, owns, requirePort, whole } from '../program/program.ts'
+import { Feature, defineFeature, owns, requirePort, resolved, whole } from '../program/program.ts'
 
 const NAME = 'shell'
 
@@ -615,7 +615,7 @@ export const feature: Feature = defineFeature({
               )
               attrs.push(['stderr', errPayload.body])
             }
-            return [
+            return resolved(
               new Source({
                 tag: 'shell',
                 attrs,
@@ -629,7 +629,7 @@ export const feature: Feature = defineFeature({
                   ? { skipped: result.stdoutSkipped, skippedAt: result.stdoutSkippedAt }
                   : {}),
               }),
-            ]
+            )
           })
         : base.interpret(node)
     },

@@ -5,7 +5,7 @@
  */
 import { Context, Effect, Schema, SchemaGetter } from 'effect'
 import { Fragment, Hit, Scanner, Span, count } from '../program/model.ts'
-import { Feature, defineFeature, owns } from '../program/program.ts'
+import { Feature, defineFeature, owns, resolved } from '../program/program.ts'
 
 const NAME = 'aggressive'
 
@@ -137,7 +137,7 @@ export const feature: Feature = defineFeature({
     },
     interpret: (node) =>
       owns(NAME)(node) && Schema.is(BareToken)(node.payload)
-        ? Effect.map(self.open(node.payload.path.replaceAll('\\', '/')), (source) => [source])
+        ? Effect.map(self.open(node.payload.path.replaceAll('\\', '/')), resolved)
         : base.interpret(node),
   }),
 })

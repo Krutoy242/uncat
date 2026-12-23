@@ -8,7 +8,7 @@ import { Effect, Schema, SchemaGetter } from 'effect'
 import * as mr from 'multi-integer-range'
 import { lineFragment } from '../program/grammar.ts'
 import { Body, Fault, verbatim } from '../program/model.ts'
-import { Feature, defineFeature, owns } from '../program/program.ts'
+import { Feature, defineFeature, owns, resolved } from '../program/program.ts'
 
 const NAME = 'link'
 
@@ -69,7 +69,7 @@ const pathOf = (target: string): Effect.Effect<string, Fault> =>
 
 export const feature: Feature = defineFeature({
   name: NAME,
-  requires: ['file'],
+  requires: ['file', 'directory'],
   syntaxCodec,
   refine: (self, base) => ({
     bodies: [
@@ -96,7 +96,9 @@ export const feature: Feature = defineFeature({
     },
     interpret: (node) =>
       owns(NAME)(node) && Schema.is(LinkToken)(node.payload)
-        ? Effect.flatMap(pathOf(node.payload.target), (path) => Effect.map(self.open(path), (source) => [source]))
+        ? Effect.flatMap(pathOf(node.payload.target), (path) =>
+            Effect.map(path.endsWith('/') || path.endsWith('\\') ? self.openDir(path) : self.open(path), resolved),
+          )
         : base.interpret(node),
   }),
 })

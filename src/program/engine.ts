@@ -251,6 +251,7 @@ const expandNode = Effect.fnUntraced(function* (
   const settle = (fields: Partial<ConstructorParameters<typeof Expanded>[0]>): Expanded =>
     new Expanded({
       node,
+      label: node.meta.label,
       literal: undefined,
       branches: [],
       fault: undefined,
@@ -299,10 +300,15 @@ const expandNode = Effect.fnUntraced(function* (
   })
   const outcome = yield* program.interpret(node).pipe(
     tentative ? Effect.provideService(Tentative, true) : (effect) => effect,
-    Effect.flatMap((sources) => Effect.forEach(sources, settleBranch, { concurrency: 16 })),
-    Effect.map((branches) => ({ branches, fault: undefined })),
+    Effect.flatMap((resolution) =>
+      Effect.map(Effect.forEach(resolution.sources, settleBranch, { concurrency: 16 }), (branches) => ({
+        branches,
+        label: resolution.label ?? label,
+        fault: undefined,
+      })),
+    ),
     Effect.catchCause((cause) =>
-      Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed({ branches: [], fault: asFault(cause) }),
+      Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed({ branches: [], label, fault: asFault(cause) }),
     ),
   )
   if (outcome.fault !== undefined) {
@@ -338,12 +344,12 @@ const expandNode = Effect.fnUntraced(function* (
     kind: 'close',
     id,
     parent: frame.correlationId,
-    label: program.label(node, branches),
+    label: outcome.label,
     depth: frame.depth,
     bytes,
     detail: '',
   })
-  return settle({ branches, enveloped })
+  return settle({ branches, enveloped, label: outcome.label })
 })
 
 export const expand = (program: Program, text: string, window: mr.MIR = whole): Effect.Effect<Expansion> =>
@@ -641,7 +647,7 @@ export const render = (
         const { span, placement } = expanded.node.meta
         if (expanded.literal !== undefined) continue
         if (expanded.fault !== undefined) continue
-        const label = program.label(expanded.node, expanded.branches)
+        const label = expanded.label
         if (!expanded.enveloped) {
           const parts = yield* Effect.forEach(expanded.branches, (branch) => interpolate(branch, mode))
           replace(code, span.start, span.end, parts.map((part) => part.text).join('\n'))

@@ -182,7 +182,7 @@ const renderGhost = (
       let carry = ''
       for (const expanded of active) {
         const { span, placement } = expanded.node.meta
-        const label = program.label(expanded.node, expanded.branches)
+        const label = expanded.label
         const hoist = level < reveal && placement === 'inline'
         const lineStart = lineStartOf(span.start)
         const sameLine = hoist && carry !== '' && lineStart < cursor

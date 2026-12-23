@@ -110,8 +110,14 @@ export class Branch extends Data.Class<{
   readonly children: Expansion | undefined
 }> {}
 
+export class Resolution extends Data.Class<{
+  readonly sources: ReadonlyArray<Source>
+  readonly label?: string
+}> {}
+
 export class Expanded extends Data.Class<{
   readonly node: Ahead.Annotated<Meta, unknown>
+  readonly label: string
   readonly literal: Replacement | undefined
   readonly branches: ReadonlyArray<Branch>
   readonly fault: Fault | undefined
@@ -146,6 +152,7 @@ export class Fault extends Data.Error<{
   readonly message: string
   readonly subject: string
   readonly hint: string
+  readonly miss?: boolean
   readonly details?: Readonly<Record<string, unknown>>
 }> {
   readonly _tag = 'Fault' as const

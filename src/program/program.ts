@@ -11,7 +11,6 @@ import {
   AssetFile,
   Attestation,
   Body,
-  Branch,
   Chunk,
   Expansion,
   Fault,
@@ -22,6 +21,7 @@ import {
   Payload,
   Presenter,
   Replacement,
+  Resolution,
   Scanner,
   Setting,
   Signal,
@@ -42,12 +42,11 @@ export class Program {
   declare mask: (text: string) => Effect.Effect<mr.MIR>
   declare attest: (text: string) => Effect.Effect<ReadonlyArray<Attestation>>
   declare literal: (node: Ahead.Annotated<Meta, unknown>) => Replacement | undefined
-  declare interpret: (node: Ahead.Annotated<Meta, unknown>) => Effect.Effect<ReadonlyArray<Source>, Fault>
+  declare interpret: (node: Ahead.Annotated<Meta, unknown>) => Effect.Effect<Resolution, Fault>
   declare recover: (
     node: Ahead.Annotated<Meta, unknown>,
     fault: Fault,
   ) => Effect.Effect<Replacement | undefined>
-  declare label: (node: Ahead.Annotated<Meta, unknown>, branches: ReadonlyArray<Branch>) => string
   declare extent: (node: Ahead.Annotated<Meta, unknown>, total: number) => mr.MIR
   declare enveloping: ReadonlyArray<(node: Ahead.Annotated<Meta, unknown>) => 'yes' | 'no' | 'abstain'>
   declare recursion: ReadonlyArray<
@@ -66,6 +65,7 @@ export class Program {
   declare locate: (path: string) => Effect.Effect<string | undefined>
   declare open: (path: string) => Effect.Effect<Source, Fault>
   declare openDir: (path: string) => Effect.Effect<Source, Fault>
+  declare openTarget: (target: string) => Effect.Effect<ReadonlyArray<Source>, Fault>
   declare walk: (
     pattern: string,
     cwd: string,
@@ -154,7 +154,6 @@ export const base = (): Program =>
     literal: () => undefined,
     interpret: (node) => missing('an interpreter')(node.meta.text),
     recover: () => Effect.succeed(undefined),
-    label: (node) => node.meta.label,
     extent: () => [[1, Infinity]],
     enveloping: [],
     recursion: [],
@@ -168,6 +167,7 @@ export const base = (): Program =>
     locate: () => Effect.succeed(undefined),
     open: missing('file access'),
     openDir: missing('directory listing'),
+    openTarget: missing('target resolution'),
     walk: (pattern) => missing('directory walking')(pattern),
     spawn: missing('subprocess execution'),
     diagnose: Effect.succeed,
@@ -216,6 +216,8 @@ export const verdict = (votes: ReadonlyArray<'yes' | 'no' | 'abstain'>, fallback
   votes.includes('no') ? false : votes.includes('yes') ? true : fallback
 
 export const whole: mr.MIR = [[1, Infinity]]
+
+export const resolved = (source: Source): Resolution => new Resolution({ sources: [source] })
 
 export const owns =
   (name: string): ((node: Ahead.Annotated<Meta, unknown>) => boolean) =>

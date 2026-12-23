@@ -5,7 +5,7 @@
  * without naming a single feature or writing a single concrete token.
  */
 import { lstat, mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises'
-import { extname, isAbsolute, join, relative, resolve } from 'node:path'
+import { extname, isAbsolute, join, relative, resolve, sep as pathSep } from 'node:path'
 import { execPath, platform } from 'node:process'
 import { pathToFileURL } from 'node:url'
 import { performance } from 'node:perf_hooks'
@@ -1446,7 +1446,7 @@ describe('expansion over a scratch project', () => {
           for (const expanded of [...onLine].toReversed()) {
             const relStart = expanded.node.meta.span.start - from
             const relEnd = expanded.node.meta.span.end - from
-            expected = `${expected.slice(0, relStart)}${program.label(expanded.node, expanded.branches)}${expected.slice(relEnd)}`
+            expected = `${expected.slice(0, relStart)}${expanded.label}${expected.slice(relEnd)}`
           }
           return skeleton.includes(expected)
         })
@@ -3583,15 +3583,16 @@ describe('byte quota ceilings and sharding', () => {
           }
         }
 
-        const sliceFrag = program.fragments.find((f) => f.position === 'suffix' && f.rank === 0)
-        if (sliceFrag !== undefined && fileBody !== undefined) {
+        const rangeMark = sliceMarkFor(10, (extent) => mr.equals(extent, [[5, 6]]))
+        assert.isAbove(Object.keys(rangeMark).length, 0, 'failed to synthesize fixed slice mark')
+        if (fileBody !== undefined) {
           const sample = fileBody.samples[0]
           if (Predicate.isObject(sample)) {
             const slicedToken = print(
               fileBody,
               encode(fileBody.codec, cloneWith(sample, { path: 'huge.log' })),
               program.fragments,
-              { [sliceFrag.feature]: ':5-10' },
+              rangeMark,
             )
             const slicedOutcome = yield* execute(
               program,
@@ -4041,6 +4042,356 @@ describe('byte quota ceilings and sharding', () => {
           sharded.report.outputs.reduce((sum, item) => sum + item.lines, 0),
           sharded.report.lines,
         )
+      }),
+    ),
+  )
+})
+
+describe('bracketed globs, nested brackets, and target resolution', () => {
+  const workdirKey = program.settings.find((setting) => setting.alias === 'C')?.key
+  const assetsKey = program.settings.find((setting) => setting.alias === 'a')?.key
+  const totalLimitKey = program.settings.find(
+    (setting) => setting.kind === 'value' && typeof setting.fallback === 'number' && setting.fallback > 1_000_000,
+  )?.key
+  const findMaterializeKey = (root: string): Effect.Effect<string | undefined> =>
+    Effect.gen(function* () {
+      if (assetsKey === undefined) return undefined
+      for (const setting of program.settings) {
+        if (setting.kind !== 'flag' || setting.fallback !== true) continue
+        const exit = yield* Effect.exit(
+          program.beforeRun(undefined).pipe(within(root, { [assetsKey]: true, [setting.key]: false })),
+        )
+        if (Exit.isSuccess(exit)) return setting.key
+      }
+      return undefined
+    })
+
+  it.effect('bracketed globs expand, honor anchored ./ and spaces, fall back on misses, and preserve inline labels', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        yield* plant(root, {
+          '.gitignore': '.agents/\nignored/\n',
+          '.agents/a.md': 'agent a\n',
+          '.agents/sub/b.md': 'agent b\n',
+          '~docs/wiki/page.md': 'tilde doc\n',
+          'my dir/one.txt': 'spaced one\n',
+          'my dir/two.txt': 'spaced two\n',
+          'src/only.ts': 'only ts\n',
+          'fallback.txt': 'fallback body\n',
+          'nested/prompt.md': `${altToken(['./.agents/**/*'], false)}\n`,
+        })
+
+        // Anchored ./ glob inside brackets bypasses .gitignore (including nested scope -> root fallback).
+        const nestedRes = yield* inspect(root, altToken(['nested/prompt.md'], false))
+        assert.strictEqual(nestedRes.faults.length, 0)
+        assert.include(nestedRes.rendered, 'agent a')
+        assert.include(nestedRes.rendered, 'agent b')
+
+        // Local ./~docs path is not rewritten by expandHome.
+        const tildeLocal = yield* inspect(root, altToken(['./~docs/wiki/**/*.md'], false))
+        assert.strictEqual(tildeLocal.faults.length, 0)
+        assert.include(tildeLocal.rendered, 'tilde doc')
+
+        // Spaces in glob directories work inside brackets.
+        const spaced = yield* inspect(root, altToken(['my dir/*.txt'], false))
+        assert.strictEqual(spaced.faults.length, 0)
+        assert.include(spaced.rendered, 'spaced one')
+        assert.include(spaced.rendered, 'spaced two')
+
+        // Empty glob falls through to the next alternative and elides cleanly when optional.
+        const fallback = yield* inspect(root, altToken(['missing/*.ts', 'fallback.txt'], false))
+        assert.strictEqual(fallback.faults.length, 0)
+        assert.include(fallback.rendered, 'fallback body')
+
+        const elided = yield* inspect(root, `before ${altToken(['missing/*.ts'], true)} after`)
+        assert.strictEqual(elided.faults.length, 0)
+        assert.strictEqual(elided.rendered, 'before after')
+
+        // Single-target glob miss preserves no-match; all-glob miss yields no-match; mixed miss points at literal path.
+        const singleMiss = yield* inspect(root, altToken(['missing/*.ts'], false))
+        assert.strictEqual(singleMiss.faults[0]?.code, 'no-match')
+
+        const allGlobMiss = yield* inspect(root, altToken(['missing/*.ts', 'other/*.md'], false))
+        assert.strictEqual(allGlobMiss.faults[0]?.code, 'no-match')
+
+        const mixedMiss = yield* inspect(root, altToken(['missing/*.ts', 'nope.txt'], false))
+        assert.strictEqual(mixedMiss.faults[0]?.code, 'not-found')
+        assert.strictEqual(mixedMiss.faults[0]?.subject, 'nope.txt')
+
+        // Inline label preserves the glob pattern (even for 1 match) in both rendered prose and ghost skeleton.
+        const inlineRes = yield* inspect(root, `see ${altToken(['src/*.ts'], false)} here`)
+        const expectedLabel = directFileBody?.label('src/*.ts', '') ?? ''
+        const resolvedLabel = directFileBody?.label('src/only.ts', '') ?? ''
+        assert.strictEqual(inlineRes.faults.length, 0)
+        assert.include(inlineRes.rendered, expectedLabel)
+        assert.include(inlineRes.skeleton, expectedLabel)
+        assert.notInclude(inlineRes.rendered, resolvedLabel)
+      }),
+    ),
+  )
+
+  it.effect('balanced nested brackets support literal-first routes (bracketed and unbracketed), glob classes, and inner pipes', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        assert.isDefined(globBody)
+        if (globBody === undefined) return
+        const root = yield* scratch
+        yield* plant(root, {
+          'app/[id]/page.tsx': 'route page\n',
+          'app/i/page.tsx': 'wrong char class match\n',
+          'src/item1.ts': 'item one\n',
+          'src/item2.ts': 'item two\n',
+          'b.txt': 'other b\n',
+          ...(platform === 'win32' ? {} : { 'a[1|2].txt': 'inner pipe file\n' }),
+        })
+
+        // Both bracketed and unbracketed paths with brackets prefer the literal file over glob matching.
+        const bracketedRoute = yield* inspect(root, altToken(['app/[id]/page.tsx'], false))
+        assert.strictEqual(bracketedRoute.faults.length, 0)
+        assert.include(bracketedRoute.rendered, 'route page')
+        assert.notInclude(bracketedRoute.rendered, 'wrong char class match')
+
+        const unbracketedRoute = yield* inspect(root, print(globBody, 'app/[id]/page.tsx', program.fragments, {}))
+        assert.strictEqual(unbracketedRoute.faults.length, 0)
+        assert.include(unbracketedRoute.rendered, 'route page')
+        assert.notInclude(unbracketedRoute.rendered, 'wrong char class match')
+
+        // Non-existent bracket pattern expands as a glob character class.
+        const classRes = yield* inspect(root, altToken(['src/item[0-9].ts'], false))
+        assert.strictEqual(classRes.faults.length, 0)
+        assert.include(classRes.rendered, 'item one')
+        assert.include(classRes.rendered, 'item two')
+
+        // Pipe inside nested brackets does not split top-level alternation.
+        if (alternationBody !== undefined) {
+          const encoded = altToken(['a[1|2].txt', 'b.txt'], false).slice(alternationBody.sigil.length)
+          const decoded = decode(alternationBody.codec, encoded)
+          assert.isTrue(Exit.isSuccess(decoded))
+          if (Exit.isSuccess(decoded) && Predicate.isObject(decoded.value) && Predicate.hasProperty(decoded.value, 'targets')) {
+            assert.deepStrictEqual(decoded.value.targets, ['a[1|2].txt', 'b.txt'])
+          }
+        }
+        if (platform === 'win32') {
+          const pipeRes = yield* inspect(root, altToken(['miss[1|2].txt', 'b.txt'], false))
+          assert.strictEqual(pipeRes.faults.length, 0)
+          assert.include(pipeRes.rendered, 'other b')
+        } else {
+          const pipeRes = yield* inspect(root, altToken(['a[1|2].txt', 'b.txt'], false))
+          assert.strictEqual(pipeRes.faults.length, 0)
+          assert.include(pipeRes.rendered, 'inner pipe file')
+          assert.notInclude(pipeRes.rendered, 'other b')
+        }
+      }),
+    ),
+  )
+
+  it.effect('unbracketed globs ignore prose brackets/ellipses, respect root scope, handle Windows slashes and ~/, and bypass .gitignore for absolute paths', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(globBody)
+        assert.isDefined(workdirKey)
+        if (globBody === undefined || workdirKey === undefined) return
+
+        yield* plant(root, {
+          '.gitignore': 'ignored/\n',
+          'ignored/secret.txt': 'hidden treasure\n',
+          'nested/doc.md': 'nested doc\n',
+          'nested/bad.bin': 'placeholder',
+          'bin/bad.bin': 'placeholder',
+          'node_modules/pkg/entry.js': 'module entry\n',
+          'src/a.ts': 'alpha ts\n',
+          'nested/prompt.md': `${print(globBody, 'bin/*.bin', program.fragments, {})}\n`,
+        })
+        yield* Effect.promise(() => writeFile(join(root, 'bin/bad.bin'), Buffer.from([1, 2, 0, 3])))
+        yield* Effect.promise(() => writeFile(join(root, 'nested/bad.bin'), Buffer.from([1, 2, 0, 3])))
+
+        // Ordinary prose with brackets, trailing dot, or non-expansion braces stays prose.
+        const proseText = `See ${globBody.sigil}user[0], ${globBody.sigil}user[0]., ${globBody.sigil}items[i], and ${globBody.sigil}foo{bar} here.`
+        const proseNodes = yield* recognize(program, proseText, whole).pipe(within(root))
+        assert.isFalse(proseNodes.some((node) => node.meta.feature === globBody.feature))
+
+        // Unbracketed glob followed by ellipsis still expands cleanly.
+        const ellipsisRes = yield* inspect(root, `Check ${print(globBody, 'src/*.ts', program.fragments, {})}...`)
+        assert.strictEqual(ellipsisRes.faults.length, 0)
+        assert.include(ellipsisRes.rendered, 'alpha ts')
+
+        // Nested document expanding a root-level glob does not get shadowed by scope.ts and reports root-relative subjects.
+        const nestedGlob = yield* inspect(root, altToken(['nested/prompt.md'], false))
+        assert.strictEqual(nestedGlob.faults[0]?.code, 'binary')
+        assert.strictEqual(nestedGlob.faults[0]?.subject, 'bin/bad.bin')
+
+        // Absolute glob (both bracketed and unbracketed) uses respect: false and extracts static prefix across node_modules.
+        const absIgnored = join(root, 'ignored', '*.txt').replaceAll('\\', '/')
+        const absBracketed = yield* inspect(root, altToken([absIgnored], false))
+        assert.strictEqual(absBracketed.faults.length, 0)
+        assert.include(absBracketed.rendered, 'hidden treasure')
+
+        const absUnbracketed = yield* inspect(root, print(globBody, absIgnored, program.fragments, {}))
+        assert.strictEqual(absUnbracketed.faults.length, 0)
+        assert.include(absUnbracketed.rendered, 'hidden treasure')
+
+        const absNodeModules = join(root, 'node_modules', '**', '*.js').replaceAll('\\', '/')
+        const nmRes = yield* inspect(root, altToken([absNodeModules], false))
+        assert.strictEqual(nmRes.faults.length, 0)
+        assert.include(nmRes.rendered, 'module entry')
+
+        // Backslash relative and absolute globs work on Windows.
+        if (platform === 'win32') {
+          const relWin = yield* inspect(root, print(globBody, '.\\ignored\\*.txt', program.fragments, {}))
+          assert.strictEqual(relWin.faults.length, 0)
+          assert.include(relWin.rendered, 'hidden treasure')
+          const absWin = yield* inspect(root, print(globBody, join(root, 'src', '*.ts'), program.fragments, {}))
+          assert.strictEqual(absWin.faults.length, 0)
+          assert.include(absWin.rendered, 'alpha ts')
+        }
+
+        // Home-relative glob expands ~/ against os.homedir() while keeping raw pattern in diagnostics.
+        const homeMissing = yield* inspect(root, altToken(['~/__uncat_nonexistent_dir__/*.txt'], false))
+        assert.strictEqual(homeMissing.faults[0]?.code, 'no-match')
+        assert.strictEqual(homeMissing.faults[0]?.subject, '~/__uncat_nonexistent_dir__/*.txt')
+
+        // Non-miss binary fault is never swallowed by alternation or optional elision.
+        const binaryAlt = yield* inspect(root, altToken(['bin/*.bin', 'nested/doc.md'], true))
+        assert.strictEqual(binaryAlt.faults[0]?.code, 'binary')
+        assert.notInclude(binaryAlt.rendered, 'nested doc')
+        assert.notInclude(binaryAlt.kinds, 'skip')
+        assert.strictEqual(binaryAlt.faults[0]?.subject, 'bin/bad.bin')
+
+        // Binary asset skipping inside bracketed globs works under --assets (plan-only).
+        const materializeKey = yield* findMaterializeKey(root)
+        if (assetsKey !== undefined && materializeKey !== undefined) {
+          yield* plant(root, { 'mix/note.txt': 'kept note\n' })
+          yield* Effect.promise(() => writeFile(join(root, 'mix/raw.bin'), Buffer.from([1, 2, 0, 3])))
+          const assetOutcome = yield* execute(
+            program,
+            new Request({
+              input: undefined,
+              output: undefined,
+              text: altToken(['mix/*'], false),
+              settings: { [workdirKey]: root, [assetsKey]: true, [materializeKey]: false },
+              present: false,
+            }),
+          )
+          assert.strictEqual(assetOutcome.report.diagnostics.length, 0)
+          assert.include(assetOutcome.text, 'kept note')
+        }
+      }),
+    ),
+  )
+
+  it.effect('globs accept slices atomically, preserve sliced labels, and fail on out-of-range, read-truncated, or asset branches', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        assert.isDefined(globBody)
+        assert.isDefined(workdirKey)
+        if (globBody === undefined || workdirKey === undefined) return
+
+        yield* plant(root, {
+          'logs/a.log': 'a1\na2\na3\n',
+          'logs/b.log': 'b1\nb2\nb3\n',
+          'short/one.log': '1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n',
+          'short/two.log': 'only one line\n',
+          'pics/note.txt': 'l1\nl2\n',
+          'big/huge.log': 'line payload for truncation test\n'.repeat(2_500),
+        })
+        yield* Effect.promise(() => writeFile(join(root, 'pics/pic.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0])))
+
+        const unbracketed = print(globBody, 'logs/*.log', program.fragments, lineOneSliceMark)
+        const unbRes = yield* inspect(root, unbracketed)
+        assert.strictEqual(unbRes.faults.length, 0)
+        assert.include(unbRes.rendered, 'a1')
+        assert.notInclude(unbRes.rendered, 'a2')
+        assert.include(unbRes.rendered, 'b1')
+        assert.notInclude(unbRes.rendered, 'b2')
+
+        const bracketed = altToken(['logs/*.log'], false, lineOneSliceMark)
+        const brRes = yield* inspect(root, `see ${bracketed} here`)
+        const suffix = Object.values(lineOneSliceMark).join('')
+        const expectedLabel = directFileBody?.label('logs/*.log', suffix) ?? ''
+        assert.strictEqual(brRes.faults.length, 0)
+        assert.include(brRes.rendered, 'a1')
+        assert.notInclude(brRes.rendered, 'a2')
+        assert.include(brRes.rendered, expectedLabel)
+        assert.include(brRes.skeleton, expectedLabel)
+
+        // Out-of-range slice on one branch fails the whole glob atomically with root-relative subject.
+        const midRangeMark = sliceMarkFor(10, (extent) => mr.equals(extent, [[5, 6]]))
+        assert.isAbove(Object.keys(midRangeMark).length, 0, 'failed to synthesize fixed slice mark')
+        const outOfRange = altToken(['short/*.log', 'logs/a.log'], true, midRangeMark)
+        const emptyRes = yield* inspect(root, outOfRange)
+        assert.strictEqual(emptyRes.faults[0]?.code, 'empty-extent')
+        assert.strictEqual(emptyRes.faults[0]?.subject, 'short/two.log')
+        assert.notInclude(emptyRes.kinds, 'skip')
+
+        // Read-truncated file in a sliced glob fails atomically with read-truncated.
+        if (totalLimitKey !== undefined) {
+          const truncOutcome = yield* execute(
+            program,
+            new Request({
+              input: undefined,
+              output: undefined,
+              text: altToken(['big/*.log'], false, midRangeMark),
+              settings: { [workdirKey]: root, [totalLimitKey]: 64_000 },
+              present: false,
+            }),
+          )
+          assert.strictEqual(truncOutcome.report.diagnostics[0]?.code, 'read-truncated')
+          assert.strictEqual(truncOutcome.report.diagnostics[0]?.subject, 'big/huge.log')
+        }
+
+        // Sliced glob hitting a supported asset under --assets fails atomically with asset-slice.
+        const materializeKey = yield* findMaterializeKey(root)
+        if (assetsKey !== undefined && materializeKey !== undefined) {
+          const assetSlice = yield* execute(
+            program,
+            new Request({
+              input: undefined,
+              output: undefined,
+              text: altToken(['pics/*'], false, lineOneSliceMark),
+              settings: { [workdirKey]: root, [assetsKey]: true, [materializeKey]: false },
+              present: false,
+            }),
+          )
+          assert.strictEqual(assetSlice.report.diagnostics[0]?.code, 'asset-slice')
+        }
+      }),
+    ),
+  )
+
+  it.effect('markdown directory links open as directory trees for relative paths and file URIs', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const root = yield* scratch
+        yield* plant(root, { 'sub/inside.txt': 'hello\n' })
+        assert.isDefined(labeledFileBody)
+        if (labeledFileBody === undefined) return
+        const sample = labeledFileBody.samples[0]
+        assert.isTrue(Predicate.isObject(sample))
+        if (!Predicate.isObject(sample)) return
+
+        const relLink = print(
+          labeledFileBody,
+          encode(labeledFileBody.codec, cloneWith(sample, { label: 'docs', target: 'sub/' })),
+          program.fragments,
+          {},
+        )
+        const relRes = yield* inspect(root, relLink)
+        assert.strictEqual(relRes.faults.length, 0)
+        assert.include(relRes.rendered, 'inside.txt')
+
+        const dirUri = pathToFileURL(join(root, 'sub') + pathSep).href
+        const uriLink = print(
+          labeledFileBody,
+          encode(labeledFileBody.codec, cloneWith(sample, { label: 'docs', target: dirUri })),
+          program.fragments,
+          {},
+        )
+        const uriRes = yield* inspect(root, uriLink)
+        assert.strictEqual(uriRes.faults.length, 0)
+        assert.include(uriRes.rendered, 'inside.txt')
       }),
     ),
   )
