@@ -7,7 +7,7 @@ import { stat } from 'node:fs/promises'
 import { relative, sep } from 'node:path'
 import { Context, Effect, Layer, Schema, SchemaGetter } from 'effect'
 import { Ambient } from '../kernel/index.ts'
-import { Body, Fault, Source, identityOf, quoted, WalkOptions } from '../program/model.ts'
+import { Body, Fault, Source, WalkOptions, Warning, identityOf, quoted } from '../program/model.ts'
 import { Feature, Program, defineFeature, owns, requirePort, whole } from '../program/program.ts'
 
 const NAME = 'directory'
@@ -183,6 +183,25 @@ export const feature: Feature = defineFeature({
       }),
     ],
     openDir: (path) => openDirectory(self, path),
+    payload: (source, body) =>
+      Effect.gen(function* () {
+        const payload = yield* base.payload(source, body)
+        if (source.tag === 'dir' && body !== '') {
+          const lastLine = source.text.slice(source.text.lastIndexOf('\n') + 1)
+          if (lastLine.startsWith('… ')) {
+            const shown = source.attrs.find(([key]) => key === 'path')?.[1] ?? source.label
+            yield* self.warn(
+              new Warning({
+                code: 'dir-truncated',
+                message: `${shown}: ${lastLine.slice(2)}`,
+                subject: shown,
+                hint: 'target a narrower subdirectory',
+              }),
+            )
+          }
+        }
+        return payload
+      }),
     interpret: (node) => {
       const token = node.payload
       return owns(NAME)(node) && Schema.is(DirectoryToken)(token)

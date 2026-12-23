@@ -16,7 +16,7 @@ import * as mr from 'multi-integer-range'
 import { Ahead, Ambient } from '../src/kernel/index.ts'
 import { Lines, diagnostics, expand, recognize, render, visit } from '../src/program/engine.ts'
 import { applicable, decode, encode, escapeRegex, print, syntaxOf } from '../src/program/grammar.ts'
-import { Diagnostic, Fault, Meta, Outcome, Presenter, Report, Signal, Source, Span, WalkOptions, WalkResult } from '../src/program/model.ts'
+import { Chunk, Diagnostic, Fault, Meta, Outcome, OutputFile, Position, Presenter, Report, Signal, Source, Span, WalkOptions, WalkResult, Warning } from '../src/program/model.ts'
 import { ActivePresenter, Program, base, verdict, whole } from '../src/program/program.ts'
 import { Request, execute, resolveSettings, shared } from '../src/program/run.ts'
 import { features, program } from '../src/program/synthesis.ts'
@@ -3231,10 +3231,10 @@ describe('byte quota ceilings and sharding', () => {
           .pipe(within(cwd, { [key]: 120 }), Effect.provideService(ActivePresenter, presenter))
         assert.isAtMost(Buffer.byteLength(finished, 'utf8'), 120)
         assert.isFalse(hasLoneSurrogate(finished))
-        const fault = seen.find((signal) => signal.kind === 'fault')
-        assert.isDefined(fault)
-        assert.isAbove(fault?.bytes ?? 0, 0)
-        assert.isAtLeast(fault?.bytes ?? 0, Buffer.byteLength(text, 'utf8') - 120)
+        const warn = seen.find((signal) => signal.kind === 'warn')
+        assert.isDefined(warn)
+        assert.isAbove(warn?.bytes ?? 0, 0)
+        assert.isAtLeast(warn?.bytes ?? 0, Buffer.byteLength(text, 'utf8') - 120)
       }
       const tinyFinished = yield* program.finalize('Привет мир'.repeat(10)).pipe(within(cwd, { [key]: 12 }))
       assert.isAtMost(Buffer.byteLength(tinyFinished, 'utf8'), 12)
@@ -3605,6 +3605,7 @@ describe('byte quota ceilings and sharding', () => {
           yield* emit('fault', 'u/0/3', 'u/0#0', 'missing.log', 0, 'not found')
           yield* emit('open', 'u/0/4', 'u/0#0', 'missing.log', 0)
           yield* emit('fault', 'u/0/4', 'u/0#0', 'missing.log', 0, 'not found')
+          yield* emit('warn', 'source-truncated', '', 'big.log', 4096, 'big.log: 4096 chars hidden')
           yield* emit('close', 'u/0', 'u', 'dev/~perf-pondering.md', 4_096)
           yield* emit('end', 'u', '', '', 9_728, '10')
 
@@ -3628,6 +3629,9 @@ describe('byte quota ceilings and sharding', () => {
                       new Diagnostic({ code: 'binary', message: 'a.jfr looks binary', subject: 'a.jfr', hint: 'text only', depth: 1, feature: 'file', line: 1 }),
                       new Diagnostic({ code: 'binary', message: 'a.jfr looks binary', subject: 'a.jfr', hint: 'text only', depth: 1, feature: 'file', line: 1 }),
                     ],
+                    warnings: [
+                      new Warning({ code: 'output-capped', message: 'output capped at 4000000 B (1 block, 100 chars omitted)', subject: 'output', hint: 'raise --total-limit', bytes: 100, chars: 100 }),
+                    ],
                     sources: 4,
                     bytes: 9_728,
                     chars: 9_728,
@@ -3649,6 +3653,9 @@ describe('byte quota ceilings and sharding', () => {
         assert.include(captured, '✖ 2')
         assert.include(captured, 'a.jfr looks binary (×2)')
         assert.include(captured, '10/10')
+        assert.include(captured, '▲ 1')
+        assert.include(captured, 'output capped at 4000000 B')
+        assert.include(captured, '▲ 1 warning')
 
         let onlyTentative = ''
         yield* Effect.gen(function* () {
@@ -3670,14 +3677,28 @@ describe('byte quota ceilings and sharding', () => {
                   report: new Report({
                     mode: hud.name,
                     skeleton: '',
-                    outputs: [],
+                    outputs: [
+                      new OutputFile({ path: join(root, 'out_01.txt'), bytes: 2048, chars: 2048, lines: 20 }),
+                      new OutputFile({ path: join(root, 'out_02.txt'), bytes: 1024, chars: 1024, lines: 10 }),
+                    ],
                     assets: [],
-                    chunks: [],
+                    chunks: [
+                      new Chunk({
+                        tag: 'file',
+                        label: 'logs/huge-dump.json',
+                        identity: 'file:logs/huge-dump.json',
+                        reference: false,
+                        file: join(root, 'out_01.txt'),
+                        from: new Position({ line: 1, column: 1 }),
+                        to: new Position({ line: 20, column: 1 }),
+                      }),
+                    ],
                     diagnostics: [],
+                    warnings: [],
                     sources: 1,
-                    bytes: 512,
-                    chars: 512,
-                    lines: 1,
+                    bytes: 3072,
+                    chars: 3072,
+                    lines: 30,
                     elapsedMs: 5,
                   }),
                 }),
@@ -3689,6 +3710,178 @@ describe('byte quota ceilings and sharding', () => {
         }).pipe(Effect.provide(shared(program)))
         assert.include(onlyTentative, '+1 done')
         assert.include(onlyTentative, '2/2')
+        assert.include(onlyTentative, 'blocks')
+        assert.include(onlyTentative, 'contents')
+        assert.include(onlyTentative, 'logs/huge-dump.json')
+        assert.include(onlyTentative, 'prose / continuation')
+        assert.notInclude(onlyTentative, '█░░░░░░░')
+      }),
+    ),
+  )
+
+  it.effect('preserves root prompt prose and intact envelopes when capping total output, and emits non-duplicated warnings', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        assert.isDefined(totalLimitSetting)
+        assert.isDefined(sourceLimitSetting)
+        assert.isDefined(shardLimitSetting)
+        assert.isDefined(workdirKey)
+        if (
+          totalLimitSetting === undefined ||
+          sourceLimitSetting === undefined ||
+          shardLimitSetting === undefined ||
+          workdirKey === undefined
+        )
+          return
+        assert.strictEqual(Number(totalLimitSetting.fallback), 4_000_000)
+        const root = yield* scratch
+        yield* plant(root, {
+          'a.txt': 'AAA '.repeat(600),
+          'b.txt': 'BBB '.repeat(600),
+          'c.txt': 'CCC '.repeat(600),
+          'prompt.md': [
+            'ROOT_START_MARKER',
+            fileToken('a.txt'),
+            'ROOT_MID_MARKER',
+            fileToken('b.txt'),
+            fileToken('c.txt'),
+            'ROOT_END_MARKER',
+          ].join('\n'),
+        })
+        const outcome = yield* execute(
+          program,
+          new Request({
+            input: 'prompt.md',
+            output: undefined,
+            text: undefined,
+            settings: { [workdirKey]: root, [totalLimitSetting.key]: 4_000 },
+            present: false,
+          }),
+        )
+        assert.strictEqual(outcome.report.diagnostics.length, 0)
+        assert.isAtMost(Buffer.byteLength(outcome.text, 'utf8'), 4_000)
+        assert.include(outcome.text, 'ROOT_START_MARKER')
+        assert.include(outcome.text, 'ROOT_MID_MARKER')
+        assert.include(outcome.text, 'ROOT_END_MARKER')
+        assert.include(outcome.text, 'output capped:')
+        assert.isTrue(outcome.report.warnings.some((w) => w.code === 'output-capped'))
+        const remainingLabels = outcome.report.chunks.filter((c) => !c.reference).map((c) => c.label)
+        assert.include(remainingLabels, 'a.txt')
+        assert.include(remainingLabels, 'c.txt')
+        assert.notInclude(remainingLabels, 'b.txt')
+
+        const falseSkip = 'prose saying 500 bytes skipped on read in plain text\n'.repeat(30)
+        const cappedPlain = yield* program.finalize(falseSkip).pipe(within(cwd, { [totalLimitSetting.key]: 400 }))
+        assert.match(cappedPlain, /⟪ output capped: \d+ chars omitted ⟫/)
+
+        const single = yield* execute(
+          program,
+          new Request({
+            input: undefined,
+            output: undefined,
+            text: fileToken('a.txt'),
+            settings: { [workdirKey]: root, [totalLimitSetting.key]: 800 },
+            present: false,
+          }),
+        )
+        assert.isAtMost(Buffer.byteLength(single.text, 'utf8'), 800)
+        assert.include(single.text, '<file path="a.txt">')
+        assert.include(single.text, '</file>')
+        assert.include(single.text, 'output capped:')
+
+        const ghostKey = program.settings.find((s) => s.kind === 'count')?.key
+        yield* plant(root, { 'big.txt': 'Z'.repeat(5_000) })
+        const warned = yield* execute(
+          program,
+          new Request({
+            input: undefined,
+            output: undefined,
+            text: fileToken('big.txt'),
+            settings: {
+              [workdirKey]: root,
+              [sourceLimitSetting.key]: 500,
+              ...(ghostKey === undefined ? {} : { [ghostKey]: 2 }),
+            },
+            present: false,
+          }),
+        )
+        const sourceWarnings = warned.report.warnings.filter((w) => w.code === 'source-truncated')
+        assert.strictEqual(sourceWarnings.length, 1)
+
+        const assetTag = '<asset path="very/long/nested/directory/path/image-name.png" file="out_image-name.png" bytes="123456" />'
+        const assetDoc = `${assetTag}\n\n<file path="a.txt">\n${'x'.repeat(2_000)}\n</file>`
+        const assetCapped = yield* program.finalize(assetDoc).pipe(within(cwd, { [totalLimitSetting.key]: 400 }))
+        assert.include(assetCapped, assetTag)
+
+        const bigText = `${'HEAD_LINE\n'.repeat(5_000)}${'MID_LINE\n'.repeat(10_000)}${'TAIL_LINE\n'.repeat(5_000)}`
+        yield* plant(root, { 'readbig.log': bigText })
+        const readWarned = yield* execute(
+          program,
+          new Request({
+            input: undefined,
+            output: undefined,
+            text: fileToken('readbig.log'),
+            settings: { [workdirKey]: root, [totalLimitSetting.key]: 64_000 },
+            present: false,
+          }),
+        )
+        assert.isTrue(readWarned.report.warnings.some((w) => w.code === 'read-truncated'))
+
+        const rawPresenter = program.presenters.find((p) => p.name === 'raw')
+        if (rawPresenter !== undefined) {
+          let stderrOut = ''
+          const origErr = process.stderr.write.bind(process.stderr)
+          const origOut = process.stdout.write.bind(process.stdout)
+          process.stderr.write = (chunk: string | Uint8Array): boolean => {
+            stderrOut += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8')
+            return true
+          }
+          process.stdout.write = (): boolean => true
+          try {
+            yield* rawPresenter.present(warned).pipe(within(root))
+          } finally {
+            process.stderr.write = origErr
+            process.stdout.write = origOut
+          }
+          assert.include(stderrOut, 'uncat: warning:')
+        }
+
+        const dirFiles: Record<string, string> = {}
+        for (let i = 0; i < 2005; i += 1) dirFiles[`many/f${i}.txt`] = 'x'
+        yield* plant(root, dirFiles)
+        const dirDup = yield* execute(
+          program,
+          new Request({
+            input: undefined,
+            output: undefined,
+            text: `${fileToken('many/')}\n${fileToken('many/')}`,
+            settings: { [workdirKey]: root },
+            present: false,
+          }),
+        )
+        assert.strictEqual(dirDup.report.warnings.filter((w) => w.code === 'dir-truncated').length, 1)
+
+        yield* plant(root, {
+          'm1.txt': 'line one\n'.repeat(150),
+          'm2.txt': 'line two\n'.repeat(150),
+          'm3.txt': 'line three\n'.repeat(150),
+          'multi.md': [fileToken('m1.txt'), fileToken('m2.txt'), fileToken('m3.txt')].join('\n'),
+        })
+        const sharded = yield* execute(
+          program,
+          new Request({
+            input: 'multi.md',
+            output: 'multi-out.md',
+            text: undefined,
+            settings: { [workdirKey]: root, [shardLimitSetting.key]: 2_000 },
+            present: false,
+          }),
+        )
+        assert.isAbove(sharded.report.outputs.length, 1)
+        assert.strictEqual(
+          sharded.report.outputs.reduce((sum, item) => sum + item.lines, 0),
+          sharded.report.lines,
+        )
       }),
     ),
   )

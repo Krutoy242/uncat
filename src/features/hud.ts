@@ -1,17 +1,16 @@
 /*
  * Human presenter that draws a live heads-up display sized to the terminal,
- * rendering progress and volume while work runs and markdown when finished.
+ * rendering progress and volume while work runs and aligned tables when done.
  */
 import { relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { styleText } from 'node:util'
+import { stripVTControlCharacters, styleText } from 'node:util'
 import { intro, log, outro } from '@clack/prompts'
 import { Context, Effect, Layer } from 'effect'
 import { HookableCore } from 'hookable'
-import { init, renderToAnsi } from 'md4x/standalone'
 import { hasTTY, isCI } from 'std-env'
 import { Ambient } from '../kernel/index.ts'
-import { Outcome, Presenter, Signal } from '../program/model.ts'
+import { Chunk, Outcome, Presenter, Signal } from '../program/model.ts'
 import { Feature, defineFeature, requirePort } from '../program/program.ts'
 
 const NAME = 'hud'
@@ -34,13 +33,6 @@ const meter = (ratio: number, width: number): string => {
 }
 
 const volume = (bytes: number): number => Math.min(1, Math.log10(bytes + 1) / 6)
-
-const segments = (ratio: number, width: number, styled = true): string => {
-  const filled = Math.round(Math.max(0, Math.min(1, ratio)) * width)
-  const full = '█'.repeat(filled)
-  const empty = '░'.repeat(width - filled)
-  return styled ? `${paint('green', full)}${paint('dim', empty)}` : `${full}${empty}`
-}
 
 const singleLine = (text: string): string => text.replace(/[\r\n\t]+/g, ' ')
 
@@ -153,7 +145,7 @@ class DisplayItem {
 class Board {
   readonly rows = new Map<string, Row>()
   readonly shards: Array<string> = []
-  readonly notes: Array<string> = []
+  warnings = 0
   root = ''
   orphanDone = 0
   orphanBytes = 0
@@ -185,7 +177,7 @@ class Board {
     else if (signal.kind === 'open') this.rows.set(signal.id, new Row(signal, this.root))
     else if (signal.kind === 'write') this.shards.push(signal.label)
     else if (signal.kind === 'end') this.finished = performance.now()
-    else if (signal.kind === 'fault' && row === undefined) this.notes.push(signal.detail)
+    else if (signal.kind === 'warn') this.warnings += 1
     else if (signal.kind === 'close' && row === undefined) {
       const parent = this.rows.get(this.resolveParent(parentIdOf(signal.parent)))
       if (parent !== undefined) {
@@ -311,7 +303,7 @@ class Board {
   lines(columns: number, height: number, settling = false): ReadonlyArray<string> {
     const children = this.childrenMap()
     let settled = this.orphanDone
-    let faults = this.notes.length
+    let faults = 0
     let totalRows = this.orphanDone
     let bytes = this.orphanBytes
     for (const row of this.rows.values()) {
@@ -408,6 +400,7 @@ class Board {
       totalRows > 0 ? `${settled}/${totalRows}` : '',
       size(bytes),
       this.shards.length > 0 ? `✂ ${this.shards.length}` : '',
+      this.warnings > 0 ? `▲ ${this.warnings}` : '',
       faults > 0 ? `✖ ${faults}` : '',
     ].filter((part) => part !== '')
     const meterPart = ` ▕${paint('cyan', meter(volume(bytes), 6))}▏`
@@ -416,6 +409,7 @@ class Board {
       totalRows > 0 ? `${settled}/${totalRows}` : '',
       `${size(bytes)}${meterPart}`,
       this.shards.length > 0 ? `✂ ${paint('magenta', String(this.shards.length))}` : '',
+      this.warnings > 0 ? paint('yellow', `▲ ${this.warnings}`) : '',
       faults > 0 ? paint('red', `✖ ${faults}`) : '',
     ].filter((part) => part !== '')
     const plainLen = 2 + plainFooterParts.join(' · ').length + 9
@@ -457,7 +451,7 @@ const makeHudPort = () => {
     if (signal.kind === 'begin') {
       board.rows.clear()
       board.shards.length = 0
-      board.notes.length = 0
+      board.warnings = 0
       board.orphanDone = 0
       board.orphanBytes = 0
       board.finished = 0
@@ -507,46 +501,92 @@ class HudPort extends Context.Service<HudPort>()('uncat/hud/HudPort', {
   )
 }
 
-let markdownReady: Promise<void> | undefined
-
-class MarkdownPort extends Context.Service<MarkdownPort>()('uncat/hud/MarkdownPort', {
-  make: Effect.sync(() => ({
-    render: (markdown: string): Effect.Effect<string> =>
-      Effect.promise(async () => {
-        await (markdownReady ??= init())
-        return renderToAnsi(markdown)
-      }),
-  })),
-}) {
-  static readonly layer: Layer.Layer<MarkdownPort> = Layer.unwrap(
-    Effect.sync(() => Layer.effect(MarkdownPort, MarkdownPort.make)),
+const alignTable = (
+  headers: ReadonlyArray<string>,
+  rows: ReadonlyArray<ReadonlyArray<string>>,
+  rightAlign: ReadonlyArray<boolean>,
+): ReadonlyArray<string> => {
+  const widths = headers.map((header, index) =>
+    Math.max(
+      stripVTControlCharacters(header).length,
+      ...rows.map((row) => stripVTControlCharacters(row[index] ?? '').length),
+    ),
   )
+  const padCell = (cell: string, index: number, last: boolean): string => {
+    const pad = Math.max(0, (widths[index] ?? 0) - stripVTControlCharacters(cell).length)
+    if (rightAlign[index] === true) return `${' '.repeat(pad)}${cell}`
+    return last ? cell : `${cell}${' '.repeat(pad)}`
+  }
+  const formatRow = (row: ReadonlyArray<string>): string =>
+    row.map((cell, index) => padCell(cell, index, index === row.length - 1)).join('  ')
+  const totalWidth = widths.reduce((sum, w) => sum + w, 0) + Math.max(0, widths.length - 1) * 2
+  return [
+    formatRow(headers.map((header) => paint('bold', header))),
+    paint('dim', '─'.repeat(totalWidth)),
+    ...rows.map(formatRow),
+  ]
 }
 
-const summary = (outcome: Outcome, root: string): string => {
+const shardContents = (chunks: ReadonlyArray<Chunk>, budget: number): string => {
+  if (chunks.length === 0) return paint('dim', 'prose / continuation')
+  const first = singleLine(chunks[0]?.label ?? '')
+  if (chunks.length === 1) return paint('dim', compactLabel(first, budget).trimEnd())
+  const last = singleLine(chunks[chunks.length - 1]?.label ?? '')
+  const sep = chunks.length === 2 ? ', ' : ' … '
+  const half = Math.max(6, Math.floor((budget - sep.length) / 2))
+  return paint('dim', `${compactLabel(first, half).trimEnd()}${sep}${compactLabel(last, half).trimEnd()}`)
+}
+
+const summary = (outcome: Outcome, root: string, columns: number): string => {
   const { report } = outcome
-  const headline = `**${report.sources}** sources · **${size(report.bytes)}** · **${report.lines}** lines · **${(report.elapsedMs / 1000).toFixed(2)} s**`
-  const outputs = report.outputs.map(
-    (output) =>
-      `| \`${(relative(root, output.path) || output.path).replaceAll('\\', '/')}\` | ${segments(output.chars / Math.max(1, report.chars), 8, false)} ${size(output.bytes)} | ${output.lines} |`,
+  const fullBlocks = report.chunks.filter((chunk) => !chunk.reference)
+  const headline = [
+    `${paint('bold', String(report.sources))} sources`,
+    paint('bold', size(report.bytes)),
+    `${paint('bold', String(report.lines))} lines`,
+    ...(fullBlocks.length > 0 ? [`${paint('bold', String(fullBlocks.length))} blocks`] : []),
+    paint('bold', `${(report.elapsedMs / 1000).toFixed(2)} s`),
+  ].join(' · ')
+  const chunksByFile = new Map<string, Array<Chunk>>()
+  for (const chunk of fullBlocks) {
+    const list = chunksByFile.get(chunk.file)
+    if (list !== undefined) list.push(chunk)
+    else chunksByFile.set(chunk.file, [chunk])
+  }
+  const maxPathLen = Math.max(
+    6,
+    ...report.outputs.map((output) => (relative(root, output.path) || output.path).replaceAll('\\', '/').length),
   )
-  const table = outputs.length === 0 ? [] : ['', '| output | volume | lines |', '| --- | --- | --- |', ...outputs]
-  const assets = report.assets.map(
-    (asset) =>
-      `| \`${(relative(root, asset.path) || asset.path).replaceAll('\\', '/')}\` | ${size(asset.bytes)} | \`${(relative(root, asset.source) || asset.source).replaceAll('\\', '/')}\` |`,
-  )
-  const assetTable = assets.length === 0 ? [] : ['', '| asset | size | target |', '| --- | --- | --- |', ...assets]
-  const chunks =
-    report.chunks.length === 0
+  const contentsBudget = Math.max(18, Math.min(48, columns - maxPathLen - 34))
+  const outputRows = report.outputs.map((output) => {
+    const shown = (relative(root, output.path) || output.path).replaceAll('\\', '/')
+    const blocks = chunksByFile.get(output.path) ?? []
+    return [
+      paint('cyan', shown),
+      size(output.bytes),
+      String(output.lines),
+      String(blocks.length),
+      shardContents(blocks, contentsBudget),
+    ]
+  })
+  const table =
+    outputRows.length === 0
       ? []
-      : ['', `**${report.chunks.length}** located blocks · first at line ${report.chunks[0]?.from.line ?? 1}`]
-  return [headline, ...table, ...assetTable, ...chunks].join('\n')
+      : ['', ...alignTable(['output', 'size', 'lines', 'blocks', 'contents'], outputRows, [false, true, true, true, false])]
+  const assetRows = report.assets.map((asset) => [
+    paint('cyan', (relative(root, asset.path) || asset.path).replaceAll('\\', '/')),
+    size(asset.bytes),
+    paint('dim', (relative(root, asset.source) || asset.source).replaceAll('\\', '/')),
+  ])
+  const assetTable =
+    assetRows.length === 0 ? [] : ['', ...alignTable(['asset', 'size', 'target'], assetRows, [false, true, false])]
+  return [headline, ...table, ...assetTable].join('\n')
 }
 
 export const feature: Feature = defineFeature({
   name: NAME,
   refine: (_, base) => ({
-    layers: [...base.layers, HudPort.layer, MarkdownPort.layer],
+    layers: [...base.layers, HudPort.layer],
     presenters: [
       ...base.presenters,
       new Presenter({
@@ -564,14 +604,45 @@ export const feature: Feature = defineFeature({
           Effect.gen(function* () {
             const frame = yield* Ambient.Current
             const hud = yield* requirePort(HudPort)
-            const markdown = yield* requirePort(MarkdownPort)
-            const rendered = yield* markdown.render(summary(outcome, frame.root))
             const tree = hud.settle()
             if (outcome.toStdout) process.stdout.write(outcome.text.endsWith('\n') ? outcome.text : `${outcome.text}\n`)
             const output = outcome.toStdout ? process.stderr : process.stdout
+            const rendered = summary(outcome, frame.root, output.columns || 80)
             intro(paint(['bgCyan', 'black', 'bold'], ' uncat '), { output })
             log.message(tree.join('\n'), { output, symbol: paint('cyan', '◇') })
             log.message(rendered.trimEnd(), { output })
+            const groupedWarnings = new Map<
+              string,
+              { code: string; message: string; hint: string; bytes: number; count: number }
+            >()
+            for (const warning of outcome.report.warnings) {
+              const key = `${warning.code}\0${warning.message}\0${warning.hint}`
+              const existing = groupedWarnings.get(key)
+              if (existing !== undefined) {
+                existing.count += 1
+                existing.bytes += warning.bytes ?? 0
+              } else {
+                groupedWarnings.set(key, {
+                  code: warning.code,
+                  message: warning.message,
+                  hint: warning.hint,
+                  bytes: warning.bytes ?? 0,
+                  count: 1,
+                })
+              }
+            }
+            const sortedWarnings = [...groupedWarnings.values()].toSorted(
+              (a, b) => Number(b.code === 'output-capped') - Number(a.code === 'output-capped') || b.bytes - a.bytes,
+            )
+            const shownWarnings = sortedWarnings.slice(0, 8)
+            for (const warning of shownWarnings) {
+              const suffix = warning.count > 1 ? ` (×${warning.count})` : ''
+              log.warn(`${warning.message}${suffix}${warning.hint === '' ? '' : `\n${warning.hint}`}`, { output })
+            }
+            if (sortedWarnings.length > shownWarnings.length) {
+              const extra = sortedWarnings.length - shownWarnings.length
+              log.warn(`+${extra} more ${extra === 1 ? 'warning' : 'warnings'}`, { output })
+            }
             const groupedDiagnostics = new Map<string, { message: string; hint: string; count: number }>()
             for (const diagnostic of outcome.report.diagnostics) {
               const key = `${diagnostic.message}\0${diagnostic.hint}`
@@ -585,10 +656,16 @@ export const feature: Feature = defineFeature({
                 output,
               })
             }
+            const warnCount = outcome.report.warnings.length
+            const warnBadge =
+              warnCount > 0 ? paint('yellow', `▲ ${warnCount} ${warnCount === 1 ? 'warning' : 'warnings'}`) : ''
+            const diagCount = outcome.report.diagnostics.length
             outro(
-              outcome.report.diagnostics.length === 0
-                ? paint('green', '◆ done')
-                : paint('red', `✖ ${outcome.report.diagnostics.length} unresolved`),
+              diagCount === 0
+                ? warnBadge === ''
+                  ? paint('green', '◆ done')
+                  : `${paint('yellow', '◆ done')} · ${warnBadge}`
+                : `${paint('red', `✖ ${diagCount} unresolved`)}${warnBadge === '' ? '' : ` · ${warnBadge}`}`,
               { output },
             )
           }),

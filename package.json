@@ -52,7 +52,6 @@
     "ignore": "^7.0.14",
     "linkify-it": "^6.1.0",
     "magic-string": "^1.4.5",
-    "md4x": "^0.0.30",
     "multi-integer-range": "^6.1.0",
     "nano-spawn": "^2.1.0",
     "oxlint": "^1.93.0",

@@ -27,6 +27,9 @@ const raw = new Presenter({
         for (const output of outcome.report.outputs) process.stdout.write(`${output.path}\n`)
         for (const asset of outcome.report.assets) process.stdout.write(`${asset.path}\n`)
       }
+      for (const warning of outcome.report.warnings) {
+        process.stderr.write(`uncat: warning: ${warning.message}${warning.hint === '' ? '' : ` (${warning.hint})`}\n`)
+      }
       for (const diagnostic of outcome.report.diagnostics) {
         process.stderr.write(`uncat: ${diagnostic.message}${diagnostic.hint === '' ? '' : ` (${diagnostic.hint})`}\n`)
       }

@@ -29,6 +29,7 @@ import {
   Spawned,
   WalkOptions,
   WalkResult,
+  Warning,
 } from './model.ts'
 export class Program {
   declare traits: Readonly<Record<string, 'parallel' | 'sequential'>>
@@ -76,6 +77,7 @@ export class Program {
   declare split: (text: string) => Effect.Effect<ReadonlyArray<string>>
   declare name: (target: string, index: number, total: number) => string
   declare observe: (signal: Signal) => Effect.Effect<void>
+  declare warn: (warning: Warning) => Effect.Effect<void>
   declare nest: (
     node: Ahead.Annotated<Meta, unknown>,
     source: Source,
@@ -107,6 +109,10 @@ export const ActivePresenter: Context.Reference<Presenter | undefined> = Context
   'uncat/program/ActivePresenter',
   { defaultValue: () => undefined },
 )
+
+export const WarningSink: Context.Reference<Array<Warning> | undefined> = Context.Reference<
+  Array<Warning> | undefined
+>('uncat/program/WarningSink', { defaultValue: () => undefined })
 
 export const Tentative: Context.Reference<boolean> = Context.Reference<boolean>('uncat/program/Tentative', {
   defaultValue: () => false,
@@ -170,6 +176,24 @@ export const base = (): Program =>
     name: (target) => target,
     observe: (signal) =>
       Effect.flatMap(ActivePresenter, (active) => (active === undefined ? Effect.void : active.observe(signal))),
+    warn: (warning) =>
+      Effect.gen(function* () {
+        const sink = yield* WarningSink
+        if (sink !== undefined) sink.push(warning)
+        const active = yield* ActivePresenter
+        if (active === undefined) return
+        yield* active.observe(
+          new Signal({
+            kind: 'warn',
+            id: warning.code,
+            parent: '',
+            label: warning.subject,
+            depth: 0,
+            bytes: warning.bytes ?? 0,
+            detail: warning.message,
+          }),
+        )
+      }),
     nest: () => (effect) => effect,
     workdir: Effect.succeed,
     selectPresenter: () => Effect.succeed(silentPresenter),

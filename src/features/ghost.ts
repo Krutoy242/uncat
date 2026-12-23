@@ -219,6 +219,9 @@ const presentGhost = (outcome: Outcome): Effect.Effect<void> =>
     writeLine(process.stdout, outcome.skeleton)
     for (const output of outcome.report.outputs) process.stderr.write(`uncat: wrote ${output.path}\n`)
     for (const asset of outcome.report.assets) process.stderr.write(`uncat: linked ${asset.path}\n`)
+    for (const warning of outcome.report.warnings) {
+      process.stderr.write(`uncat: warning: ${warning.message}${warning.hint === '' ? '' : ` (${warning.hint})`}\n`)
+    }
     for (const diagnostic of outcome.report.diagnostics) {
       process.stderr.write(`uncat: ${diagnostic.message}${diagnostic.hint === '' ? '' : ` (${diagnostic.hint})`}\n`)
     }

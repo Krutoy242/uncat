@@ -60,7 +60,7 @@ cd; echo @@dir/inside.txt | uncat # hello ~
 - **Quotas and Slicing** (all limits are configurable):
   - **Single-source limit (~340 KB, `--source-limit`)**: middle truncation of an individual file's own payload (excluding recursive children) with a hidden char count indicator
   - **Output shard limit (~350 KB, `--shard-limit`)**: splits final result into `name_{01,02,...}.ext` files when writing to disk
-  - **Total output limit (~2 MB, `--total-limit`)**: cap on the entire expanded output
+  - **Total output limit (~4 MB, `--total-limit`)**: cap on the entire expanded output (preserves root prompt prose by shedding middle blocks first)
 - **Execution**: asynchronous parallel pipeline; ordered side effects (shell) run sequentially.
 
 ## Output Format

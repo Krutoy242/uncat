@@ -5,7 +5,7 @@
  */
 import { Effect, Schema } from 'effect'
 import { utf8PrefixEnd, utf8SuffixStart } from '../program/engine.ts'
-import { Payload, value } from '../program/model.ts'
+import { Payload, Warning, value } from '../program/model.ts'
 import { Feature, defineFeature } from '../program/program.ts'
 
 const limit = value({
@@ -56,7 +56,7 @@ const elide = (
 
 export const feature: Feature = defineFeature({
   name: 'truncate',
-  refine: (_, base) => ({
+  refine: (self, base) => ({
     settings: [...base.settings, limit],
     payload: (source, body) =>
       Effect.gen(function* () {
@@ -72,6 +72,15 @@ export const feature: Feature = defineFeature({
           const lead = at > 0 && payload.body[at - 1] === '\n' ? '' : '\n'
           const marker = `${lead}${markerOf(0, skipped)}\n`
           if (bodyBytes + Buffer.byteLength(marker, 'utf8') <= max) {
+            yield* self.warn(
+              new Warning({
+                code: source.tag === 'stderr' ? 'stderr-truncated' : 'read-truncated',
+                message: `${source.label}${source.tag === 'stderr' ? ' (stderr)' : ''}: ${skipped} bytes skipped on read`,
+                subject: source.label,
+                hint: 'raise --total-limit to read the full source',
+                bytes: skipped,
+              }),
+            )
             return new Payload({
               ...payload,
               attrs,
@@ -80,6 +89,21 @@ export const feature: Feature = defineFeature({
           }
         }
         const cut = elide(payload.body, max, skipped, source.skippedAt)
+        const hiddenBytes = Math.max(0, bodyBytes - Buffer.byteLength(cut.body, 'utf8')) + skipped
+        const reason =
+          skipped > 0
+            ? `${cut.hidden} chars hidden, ${skipped} bytes skipped on read`
+            : `${cut.hidden} chars hidden`
+        yield* self.warn(
+          new Warning({
+            code: source.tag === 'stderr' ? 'stderr-truncated' : 'source-truncated',
+            message: `${source.label}${source.tag === 'stderr' ? ' (stderr)' : ''}: ${reason}`,
+            subject: source.label,
+            hint: skipped > 0 ? 'raise --source-limit and --total-limit' : 'raise --source-limit',
+            bytes: hiddenBytes,
+            chars: cut.hidden,
+          }),
+        )
         return new Payload({ attrs, body: cut.body, hidden: payload.hidden + cut.hidden })
       }),
   }),

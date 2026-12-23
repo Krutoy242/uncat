@@ -174,6 +174,15 @@ export class Diagnostic extends Data.Class<{
   readonly details?: Readonly<Record<string, unknown>>
 }> {}
 
+export class Warning extends Data.Class<{
+  readonly code: string
+  readonly message: string
+  readonly subject: string
+  readonly hint: string
+  readonly bytes?: number
+  readonly chars?: number
+}> {}
+
 export class OutputFile extends Data.Class<{
   readonly path: string
   readonly bytes: number
@@ -195,6 +204,7 @@ export class Report extends Data.Class<{
   readonly assets: ReadonlyArray<AssetFile>
   readonly chunks: ReadonlyArray<Chunk>
   readonly diagnostics: ReadonlyArray<Diagnostic>
+  readonly warnings: ReadonlyArray<Warning>
   readonly sources: number
   readonly bytes: number
   readonly chars: number
@@ -213,7 +223,7 @@ export class Outcome extends Data.Class<{
 }
 
 export class Signal extends Data.Class<{
-  readonly kind: 'begin' | 'open' | 'close' | 'skip' | 'fault' | 'write' | 'end'
+  readonly kind: 'begin' | 'open' | 'close' | 'skip' | 'fault' | 'warn' | 'write' | 'end'
   readonly id: string
   readonly parent: string
   readonly label: string

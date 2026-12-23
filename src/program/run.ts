@@ -8,9 +8,9 @@ import { basename, dirname, extname, join, resolve } from 'node:path'
 import { text as readAll } from 'node:stream/consumers'
 import { Clock, Data, Effect, Layer, Schema } from 'effect'
 import { Ambient } from '../kernel/index.ts'
-import { diagnostics, expand, render, visit } from './engine.ts'
-import { Chunk, Fault, OutputFile, Outcome, Report, Setting, Signal } from './model.ts'
-import { ActivePresenter, Program, UnrestrictedRead } from './program.ts'
+import { Lines, diagnostics, expand, render, visit } from './engine.ts'
+import { Chunk, Fault, OutputFile, Outcome, Report, Setting, Signal, Warning } from './model.ts'
+import { ActivePresenter, Program, UnrestrictedRead, WarningSink } from './program.ts'
 
 export class Request extends Data.Class<{
   readonly input: string | undefined
@@ -57,7 +57,7 @@ const fault = (code: string, message: string, subject: string, hint: string): Fa
 const measure = (text: string): { readonly bytes: number; readonly chars: number; readonly lines: number } => ({
   bytes: Buffer.byteLength(text),
   chars: text.length,
-  lines: text === '' ? 0 : text.split('\n').length,
+  lines: new Lines(text).size,
 })
 
 const defaultTarget = (path: string): string => {
@@ -139,6 +139,7 @@ export const run: (program: Program, request: Request) => Effect.Effect<Outcome,
   const root = yield* program.workdir(process.cwd()).pipe(Effect.provideService(Ambient.Current, bootstrap))
   const frame = new Ambient.Frame({ correlationId: 'u', scope: root, root, depth: 0, lineage: [], settings })
   const active = request.present ? presenter : undefined
+  const warnings: Array<Warning> = []
   const outcome = yield* Effect.gen(function* () {
     const input = yield* origin(program, request, root)
     yield* program.beforeRun(input.target)
@@ -160,7 +161,12 @@ export const run: (program: Program, request: Request) => Effect.Effect<Outcome,
       const needsSkeleton = !request.present || presenter.skeleton
       const [rendered, skeleton] = yield* Effect.all([
         render(program, tree, attested),
-        needsSkeleton ? program.tree(tree, attested) : Effect.succeed(''),
+        needsSkeleton
+          ? program.tree(tree, attested).pipe(
+              Effect.provideService(WarningSink, undefined),
+              Effect.provideService(ActivePresenter, undefined),
+            )
+          : Effect.succeed(''),
       ]).pipe(planned.provide)
       const text = yield* program.finalize(rendered)
       if (input.target !== undefined) yield* program.materializeAssets(planned.assets)
@@ -183,6 +189,7 @@ export const run: (program: Program, request: Request) => Effect.Effect<Outcome,
         assets: planned.assets,
         chunks,
         diagnostics: diagnostics(tree),
+        warnings,
         sources,
         ...measure(text),
         elapsedMs,
@@ -204,6 +211,7 @@ export const run: (program: Program, request: Request) => Effect.Effect<Outcome,
     program.wrapRun,
     Effect.provideService(Ambient.Current, frame),
     Effect.provideService(ActivePresenter, active),
+    Effect.provideService(WarningSink, warnings),
   )
   if (request.present) yield* presenter.present(outcome).pipe(Effect.provideService(Ambient.Current, frame))
   yield* program.afterRun(program, outcome).pipe(Effect.provideService(Ambient.Current, frame))
