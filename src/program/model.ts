@@ -92,6 +92,8 @@ export class Source extends Data.Class<{
   readonly kind: string
   readonly text: string
   readonly extent: mr.MIR
+  readonly skipped?: number
+  readonly skippedAt?: number
 }> {}
 
 export class Payload extends Data.Class<{
@@ -133,6 +135,10 @@ export class Spawned extends Data.Class<{
   readonly exitCode: number
   readonly durationMs: number
   readonly cwd: string
+  readonly stdoutSkipped?: number
+  readonly stdoutSkippedAt?: number
+  readonly stderrSkipped?: number
+  readonly stderrSkippedAt?: number
 }> {}
 
 export class Fault extends Data.Error<{

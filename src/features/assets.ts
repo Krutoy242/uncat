@@ -219,7 +219,9 @@ export const feature: Feature = defineFeature({
         visit(root, (expanded, branch) => {
           if (branch === undefined || !expanded.enveloped || branch.source.identity === '') return
           occurrences.push(new Occurrence({ identity: branch.source.identity, extent: branch.source.extent }))
-          members.set(branch.source.identity, [...(members.get(branch.source.identity) ?? []), branch])
+          const group = members.get(branch.source.identity)
+          if (group !== undefined) group.push(branch)
+          else members.set(branch.source.identity, [branch])
         })
         const plan = self.plan(occurrences, attested)
         const claimed = new Set<string>()

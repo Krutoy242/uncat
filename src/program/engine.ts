@@ -299,7 +299,7 @@ const expandNode = Effect.fnUntraced(function* (
   })
   const outcome = yield* program.interpret(node).pipe(
     tentative ? Effect.provideService(Tentative, true) : (effect) => effect,
-    Effect.flatMap((sources) => Effect.forEach(sources, settleBranch, { concurrency: 'unbounded' })),
+    Effect.flatMap((sources) => Effect.forEach(sources, settleBranch, { concurrency: 16 })),
     Effect.map((branches) => ({ branches, fault: undefined })),
     Effect.catchCause((cause) =>
       Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed({ branches: [], fault: asFault(cause) }),
@@ -549,7 +549,11 @@ const windowed = (code: MagicString, lines: Lines, window: mr.MIR): string => {
 
 class Block extends Data.Class<{ readonly text: string; readonly reference: boolean }> {}
 
-class Rendered extends Data.Class<{ readonly text: string; readonly detached: ReadonlyArray<string> }> {}
+class Rendered extends Data.Class<{
+  readonly text: string
+  readonly detached: ReadonlyArray<string>
+  readonly seam?: number
+}> {}
 
 export const merge = (group: ReadonlyArray<Branch>, text: string, window: mr.MIR): Expansion | undefined => {
   const seen = new Map<number, Expanded>()
@@ -573,7 +577,9 @@ export const render = (
   visit(root, (expanded, branch) => {
     if (branch === undefined || !expanded.enveloped || branch.source.identity === '') return
     occurrences.push(new Occurrence({ identity: branch.source.identity, extent: branch.source.extent }))
-    members.set(branch.source.identity, [...(members.get(branch.source.identity) ?? []), branch])
+    const group = members.get(branch.source.identity)
+    if (group !== undefined) group.push(branch)
+    else members.set(branch.source.identity, [branch])
   })
   const plan = program.plan(occurrences, attested)
   const claimed = new Set<string>()
@@ -588,13 +594,15 @@ export const render = (
           new Rendered({
             text: new Lines(source.text).slice(source.extent, (a, b) => source.text.slice(a, b)),
             detached: [],
+            ...(source.skippedAt === undefined ? {} : { seam: source.skippedAt }),
           }),
         )
-      : expansionOf(new Expansion({ ...children, window: source.extent }), mode)
+      : expansionOf(new Expansion({ ...children, window: source.extent }), mode, source.skippedAt)
 
   const block = Effect.fnUntraced(function* (source: Source, children: Expansion | undefined) {
     const inner = yield* body(source, children, 'detached')
-    const payload = yield* program.payload(source, inner.text)
+    const adjusted = inner.seam === undefined ? source : new Source({ ...source, skippedAt: inner.seam })
+    const payload = yield* program.payload(adjusted, inner.text)
     return [program.envelope(source, payload), ...inner.detached].join('\n\n')
   })
 
@@ -617,12 +625,13 @@ export const render = (
 
   const interpolate = Effect.fnUntraced(function* (branch: Branch, mode: 'inline' | 'detached') {
     const inner = yield* body(branch.source, branch.children, mode)
-    const payload = yield* program.payload(branch.source, inner.text)
+    const adjusted = inner.seam === undefined ? branch.source : new Source({ ...branch.source, skippedAt: inner.seam })
+    const payload = yield* program.payload(adjusted, inner.text)
     const text = payload.body.replace(/\n$/, '')
     return new Rendered({ text, detached: inner.detached })
   })
 
-  function expansionOf(expansion: Expansion, mode: 'inline' | 'detached'): Effect.Effect<Rendered> {
+  function expansionOf(expansion: Expansion, mode: 'inline' | 'detached', seam?: number): Effect.Effect<Rendered> {
     return Effect.gen(function* () {
       const lines = new Lines(expansion.text)
       const code = new MagicString(expansion.text)
@@ -656,7 +665,21 @@ export const render = (
           if (fresh.length > 0) code.appendRight(lineStartOf(span.start), `${fresh.join('\n\n')}\n\n`)
         }
       }
-      return new Rendered({ text: windowed(code, lines, expansion.window), detached })
+      const text = windowed(code, lines, expansion.window)
+      let mappedSeam: number | undefined
+      if (seam !== undefined && lines.covers(expansion.window)) {
+        const clamped = Math.max(0, Math.min(expansion.text.length, seam))
+        if (clamped === 0) mappedSeam = 0
+        else if (clamped === expansion.text.length) mappedSeam = text.length
+        else {
+          try {
+            mappedSeam = code.slice(0, clamped).length
+          } catch {
+            mappedSeam = Math.round((clamped / Math.max(1, expansion.text.length)) * text.length)
+          }
+        }
+      }
+      return new Rendered({ text, detached, ...(mappedSeam === undefined ? {} : { seam: mappedSeam }) })
     })
   }
 

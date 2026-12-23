@@ -10,7 +10,7 @@ import { Clock, Data, Effect, Layer, Schema } from 'effect'
 import { Ambient } from '../kernel/index.ts'
 import { diagnostics, expand, render, visit } from './engine.ts'
 import { Chunk, Fault, OutputFile, Outcome, Report, Setting, Signal } from './model.ts'
-import { ActivePresenter, Program } from './program.ts'
+import { ActivePresenter, Program, UnrestrictedRead } from './program.ts'
 
 export class Request extends Data.Class<{
   readonly input: string | undefined
@@ -81,7 +81,7 @@ const origin = Effect.fnUntraced(function* (program: Program, request: Request, 
       target: request.output === undefined ? undefined : resolve(root, request.output),
     })
   if (request.input !== undefined && request.input !== '-') {
-    const source = yield* program.open(request.input)
+    const source = yield* program.open(request.input).pipe(Effect.provideService(UnrestrictedRead, true))
     if (source.tag === 'asset')
       return yield* fault('binary', `${request.input} looks binary`, request.input, 'only text files can be expanded')
     const target =
@@ -201,6 +201,7 @@ export const run: (program: Program, request: Request) => Effect.Effect<Outcome,
       return new Outcome({ text, report, toStdout: input.target === undefined })
     }).pipe(Ambient.within({ scope: input.scope, lineage: input.identity === '' ? [] : [input.identity] }))
   }).pipe(
+    program.wrapRun,
     Effect.provideService(Ambient.Current, frame),
     Effect.provideService(ActivePresenter, active),
   )

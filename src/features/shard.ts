@@ -27,29 +27,35 @@ const chunkSpans = (program: Program, text: string): ReadonlyArray<readonly [num
 
 const split = (program: Program, text: string, max: number): ReadonlyArray<string> => {
   const shards: Array<string> = []
+  const allSpans = chunkSpans(program, text)
+  let spanIdx = 0
+  let cursor = 0
   let rest = text
   while (Buffer.byteLength(rest, 'utf8') > max) {
     const cap = utf8PrefixEnd(rest, max)
     const minCut = utf8PrefixEnd(rest, Math.floor(max / 2))
-    const spans = chunkSpans(program, rest)
-    const block = spans
-      .map(([start]) => start)
-      .filter((offset) => offset > minCut && offset <= cap)
-      .at(-1)
-    const intactStraddler =
-      block ??
-      spans
-        .filter(
-          ([start, end]) =>
-            start > 0 && start <= cap && end > cap && Buffer.byteLength(rest.slice(start, end), 'utf8') <= max,
-        )
-        .at(-1)?.[0]
+    while (spanIdx < allSpans.length && (allSpans[spanIdx]?.[0] ?? 0) < cursor) spanIdx += 1
+    let block: number | undefined
+    let straddler: number | undefined
+    for (let i = spanIdx; i < allSpans.length; i++) {
+      const entry = allSpans[i]
+      if (entry === undefined) break
+      const start = entry[0] - cursor
+      const end = entry[1] - cursor
+      if (start > cap) break
+      if (start > minCut) block = start
+      if (start > 0 && end > cap && Buffer.byteLength(rest.slice(start, end), 'utf8') <= max) {
+        straddler = start
+      }
+    }
+    const intactStraddler = block ?? straddler
     const paragraph = cap >= 2 ? rest.lastIndexOf('\n\n', cap - 2) : -1
     const line = cap >= 1 ? rest.lastIndexOf('\n', cap - 1) : -1
     const chosen = intactStraddler ?? (paragraph > minCut ? paragraph + 2 : line > minCut ? line + 1 : cap)
     const cut = Math.max(utf8FirstStep(rest), chosen)
     shards.push(rest.slice(0, cut))
-    rest = rest.slice(cut)
+    cursor += cut
+    rest = text.slice(cursor)
   }
   return rest === '' && shards.length > 0 ? shards : [...shards, rest]
 }

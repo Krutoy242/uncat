@@ -34,18 +34,60 @@ const fenced = (text: string): ReadonlyArray<readonly [number, number]> => {
   return ranges
 }
 
-const INLINE = /(?<!`)(`+)(?!`)((?:(?!\n\n)[\s\S])*?[^`])\1(?!`)/g
+const scanInlineParagraph = (text: string, base: number, start: number, end: number, out: Array<readonly [number, number]>): void => {
+  const runs: Array<{ readonly pos: number; readonly len: number }> = []
+  const byLen = new Map<number, Array<number>>()
+  for (let i = start; i < end; ) {
+    if (text.charCodeAt(i) !== 96) {
+      i += 1
+      continue
+    }
+    let j = i + 1
+    while (j < end && text.charCodeAt(j) === 96) j += 1
+    const len = j - i
+    const idx = runs.length
+    runs.push({ pos: i, len })
+    const bucket = byLen.get(len)
+    if (bucket !== undefined) bucket.push(idx)
+    else byLen.set(len, [idx])
+    i = j
+  }
+  const cursors = new Map<number, number>()
+  for (let i = 0; i < runs.length; i++) {
+    const open = runs[i]
+    if (open === undefined) continue
+    const bucket = byLen.get(open.len)
+    if (bucket === undefined) continue
+    let ptr = cursors.get(open.len) ?? 0
+    while (ptr < bucket.length && (bucket[ptr] ?? -1) <= i) ptr += 1
+    cursors.set(open.len, ptr)
+    const matchIdx = bucket[ptr]
+    if (matchIdx === undefined) continue
+    const close = runs[matchIdx]
+    if (close === undefined) continue
+    const contentStart = open.pos + open.len
+    const contentEnd = close.pos - 1
+    if (contentEnd >= contentStart) out.push([base + contentStart, base + contentEnd])
+    i = matchIdx
+  }
+}
 
-const spans = (text: string, hidden: mr.MIR): ReadonlyArray<readonly [number, number]> =>
-  text.length === 0
-    ? []
-    : mr.subtract([[0, text.length - 1]], hidden).flatMap(([from, to]) =>
-        [...text.slice(from, to + 1).matchAll(INLINE)].map((match) => {
-          const size = (match[1] ?? '').length
-          const start = from + match.index
-          return [start + size, start + match[0].length - size - 1] as const
-        }),
-      )
+const spans = (text: string, hidden: mr.MIR): ReadonlyArray<readonly [number, number]> => {
+  if (text.length === 0) return []
+  const out: Array<readonly [number, number]> = []
+  for (const [from, to] of mr.subtract([[0, text.length - 1]], hidden)) {
+    const segment = text.slice(from, to + 1)
+    let paraStart = 0
+    while (paraStart < segment.length) {
+      const brk = segment.indexOf('\n\n', paraStart)
+      const paraEnd = brk === -1 ? segment.length : brk
+      scanInlineParagraph(segment, from, paraStart, paraEnd, out)
+      if (brk === -1) break
+      paraStart = brk + 2
+    }
+  }
+  return out
+}
 
 export const feature: Feature = defineFeature({
   name: 'fences',

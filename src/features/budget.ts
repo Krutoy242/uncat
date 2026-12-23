@@ -20,6 +20,8 @@ export const feature: Feature = defineFeature({
   name: 'budget',
   refine: (self, base) => ({
     settings: [...base.settings, limit],
+    readLimit: () =>
+      Effect.zipWith(base.readLimit(), limit.read, (inherited, max) => Math.min(inherited, Math.max(max, 64_000))),
     finalize: (text) =>
       Effect.gen(function* () {
         const finished = yield* base.finalize(text)

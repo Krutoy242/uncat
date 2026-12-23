@@ -16,9 +16,9 @@ import * as mr from 'multi-integer-range'
 import { Ahead, Ambient } from '../src/kernel/index.ts'
 import { Lines, diagnostics, expand, recognize, render, visit } from '../src/program/engine.ts'
 import { applicable, decode, encode, escapeRegex, print, syntaxOf } from '../src/program/grammar.ts'
-import { Fault, Meta, Presenter, Signal, Source, Span, WalkOptions, WalkResult } from '../src/program/model.ts'
+import { Diagnostic, Fault, Meta, Outcome, Presenter, Report, Signal, Source, Span, WalkOptions, WalkResult } from '../src/program/model.ts'
 import { ActivePresenter, Program, base, verdict, whole } from '../src/program/program.ts'
-import { Request, execute, resolveSettings } from '../src/program/run.ts'
+import { Request, execute, resolveSettings, shared } from '../src/program/run.ts'
 import { features, program } from '../src/program/synthesis.ts'
 import { expandText, plant, scratch, within } from './harness.ts'
 
@@ -3339,6 +3339,356 @@ describe('byte quota ceilings and sharding', () => {
         assert.include(stderrAttr, 'chars hidden')
         assert.isAtMost(Buffer.byteLength(stderrAttr, 'utf8'), 200)
         assert.isFalse(hasLoneSurrogate(outcome.text))
+      }),
+    ),
+  )
+
+  it.effect('sniffs binary headers before reading oversized files, skips middle bytes, and rejects slicing truncated files', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        assert.isDefined(workdirKey)
+        assert.isDefined(totalLimitSetting)
+        assert.isDefined(sourceLimitSetting)
+        if (workdirKey === undefined || totalLimitSetting === undefined || sourceLimitSetting === undefined) return
+        const root = yield* scratch
+        const bigBin = Buffer.alloc(120_000, 0x41)
+        bigBin[10] = 0
+        yield* Effect.promise(() => writeFile(join(root, 'blob.bin'), bigBin))
+        const binaryExit = yield* Effect.exit(
+          program.open('blob.bin').pipe(within(root, { [totalLimitSetting.key]: 64_000 })),
+        )
+        assert.isTrue(Exit.isFailure(binaryExit))
+        if (Exit.isFailure(binaryExit)) {
+          assert.include(String(binaryExit.cause), 'looks binary')
+          const err = binaryExit.cause.reasons.find((r) => r._tag === 'Fail')
+          if (err !== undefined && err._tag === 'Fail' && err.error instanceof Fault) {
+            assert.strictEqual(err.error.code, 'binary')
+            assert.strictEqual(err.error.subject, 'blob.bin')
+          }
+        }
+
+        const bigText = `${'HEAD_LINE\n'.repeat(5_000)}${'MID_LINE\n'.repeat(10_000)}${'TAIL_LINE\n'.repeat(5_000)}`
+        yield* plant(root, { 'huge.log': bigText })
+        const loaded = yield* program.open('huge.log').pipe(within(root, { [totalLimitSetting.key]: 64_000 }))
+        assert.include(loaded.text, 'HEAD_LINE')
+        assert.include(loaded.text, 'TAIL_LINE')
+        assert.isAbove(loaded.skipped ?? 0, 0)
+        assert.isBelow(Buffer.byteLength(loaded.text, 'utf8'), Buffer.byteLength(bigText, 'utf8'))
+        assert.isFalse(hasLoneSurrogate(loaded.text))
+
+        const payload = yield* program
+          .payload(loaded, loaded.text)
+          .pipe(within(root, { [totalLimitSetting.key]: 64_000, [sourceLimitSetting.key]: 1_000 }))
+        assert.include(payload.body, 'bytes skipped on read')
+        assert.isTrue(payload.attrs.some(([k]) => k === 'skipped-bytes'))
+
+        const widePayload = yield* program
+          .payload(loaded, loaded.text)
+          .pipe(within(root, { [totalLimitSetting.key]: 64_000 }))
+        assert.include(widePayload.body, 'bytes skipped on read')
+        assert.isTrue(widePayload.attrs.some(([k]) => k === 'skipped-bytes'))
+
+        const uneven = new Source({
+          ...probeSource(`${'H\n'.repeat(100)}${'T\n'.repeat(1000)}`),
+          skipped: 5000,
+          skippedAt: 200,
+        })
+        const unevenPayload = yield* program
+          .payload(uneven, uneven.text)
+          .pipe(within(root, { [sourceLimitSetting.key]: 600 }))
+        assert.include(unevenPayload.body, 'bytes skipped on read')
+        assert.isAtMost(Buffer.byteLength(unevenPayload.body, 'utf8'), 600)
+
+        const rawFrag = program.fragments.find((f) => f.position === 'prefix' && f.description.toLowerCase().includes('raw'))
+        const fileBody = fileBodies[0]
+        if (rawFrag !== undefined && fileBody !== undefined) {
+          const sample = fileBody.samples[0]
+          const rawSample = rawFrag.samples(fileBody.sigil)[0]
+          if (Predicate.isObject(sample) && rawSample !== undefined) {
+            const rawToken = print(
+              fileBody,
+              encode(fileBody.codec, cloneWith(sample, { path: 'huge.log' })),
+              program.fragments,
+              { [rawFrag.feature]: encode(rawFrag.codec, rawSample) },
+            )
+            const rawOutcome = yield* execute(
+              program,
+              new Request({
+                input: undefined,
+                output: undefined,
+                text: rawToken,
+                settings: { [workdirKey]: root, [totalLimitSetting.key]: 64_000 },
+                present: false,
+              }),
+            )
+            assert.include(rawOutcome.text, 'bytes skipped on read')
+            assert.notInclude(rawOutcome.text, '<file')
+          }
+        }
+
+        const sliceFrag = program.fragments.find((f) => f.position === 'suffix' && f.rank === 0)
+        if (sliceFrag !== undefined && fileBody !== undefined) {
+          const sample = fileBody.samples[0]
+          if (Predicate.isObject(sample)) {
+            const slicedToken = print(
+              fileBody,
+              encode(fileBody.codec, cloneWith(sample, { path: 'huge.log' })),
+              program.fragments,
+              { [sliceFrag.feature]: ':5-10' },
+            )
+            const slicedOutcome = yield* execute(
+              program,
+              new Request({
+                input: undefined,
+                output: undefined,
+                text: slicedToken,
+                settings: { [workdirKey]: root, [totalLimitSetting.key]: 64_000 },
+                present: false,
+              }),
+            )
+            assert.strictEqual(slicedOutcome.report.diagnostics[0]?.code, 'read-truncated')
+          }
+        }
+      }),
+    ),
+  )
+
+  it.effect('preserves caller-specific subjects on cached binary faults across aliases', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        assert.isDefined(workdirKey)
+        if (workdirKey === undefined) return
+        const root = yield* scratch
+        yield* Effect.promise(() => writeFile(join(root, 'bad.bin'), Buffer.from([1, 2, 0, 3])))
+        yield* plant(root, {
+          'doc.md': `${fileToken('bad.bin')}\n${fileToken('./bad.bin')}\n`,
+        })
+        const outcome = yield* execute(
+          program,
+          new Request({
+            input: 'doc.md',
+            output: undefined,
+            text: undefined,
+            settings: { [workdirKey]: root },
+            present: false,
+          }),
+        )
+        assert.strictEqual(outcome.report.diagnostics.length, 2)
+        const subjects = outcome.report.diagnostics.map((d) => d.subject).toSorted()
+        assert.deepStrictEqual(subjects, ['./bad.bin', 'bad.bin'])
+        for (const diag of outcome.report.diagnostics) assert.strictEqual(diag.code, 'binary')
+      }),
+    ),
+  )
+
+  it.live('caps runaway shell stdout via streaming head+tail capture and propagates skipped bytes', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        assert.isDefined(totalLimitSetting)
+        assert.isDefined(sourceLimitSetting)
+        assert.isDefined(shellBody)
+        assert.isDefined(workdirKey)
+        if (
+          totalLimitSetting === undefined ||
+          sourceLimitSetting === undefined ||
+          shellBody === undefined ||
+          workdirKey === undefined
+        )
+          return
+        const root = yield* scratch
+        const command = `node -e "process.stdout.write('START_MARKER\\n'); process.stdout.write('X'.repeat(120000)); process.stdout.write('\\nEND_MARKER\\n')"`
+        const result = yield* program
+          .spawn(command)
+          .pipe(within(root, { [totalLimitSetting.key]: 64_000, ...shellSettings }))
+        assert.strictEqual(result.exitCode, 0)
+        assert.include(result.stdout, 'START_MARKER')
+        assert.include(result.stdout, 'END_MARKER')
+        assert.isAbove(result.stdoutSkipped ?? 0, 0)
+        assert.isFalse(hasLoneSurrogate(result.stdout))
+
+        const sample = shellBody.samples[0]
+        if (Predicate.isObject(sample)) {
+          const token = print(shellBody, encode(shellBody.codec, cloneWith(sample, { command })), program.fragments, {})
+          const outcome = yield* execute(
+            program,
+            new Request({
+              input: undefined,
+              output: undefined,
+              text: token,
+              settings: {
+                [workdirKey]: root,
+                [totalLimitSetting.key]: 64_000,
+                [sourceLimitSetting.key]: 1_000,
+                ...shellSettings,
+              },
+              present: false,
+            }),
+          )
+          assert.include(outcome.text, 'bytes skipped on read')
+          assert.include(outcome.text, 'skipped-bytes="')
+
+          const stderrCmd = `node -e "process.stderr.write('E_HEAD\\n'); process.stderr.write('E'.repeat(120000)); process.stderr.write('\\nE_TAIL\\n')"`
+          const stderrRes = yield* program
+            .spawn(stderrCmd)
+            .pipe(within(root, { [totalLimitSetting.key]: 64_000, ...shellSettings }))
+          assert.isAbove(stderrRes.stderrSkipped ?? 0, 0)
+          const stderrToken = print(
+            shellBody,
+            encode(shellBody.codec, cloneWith(sample, { command: stderrCmd })),
+            program.fragments,
+            {},
+          )
+          const stderrOutcome = yield* execute(
+            program,
+            new Request({
+              input: undefined,
+              output: undefined,
+              text: stderrToken,
+              settings: { [workdirKey]: root, [totalLimitSetting.key]: 64_000, ...shellSettings },
+              present: false,
+            }),
+          )
+          assert.include(stderrOutcome.text, 'bytes skipped on read')
+        }
+      }),
+    ),
+  )
+
+  it.effect('masks exact inline code ranges linearly on long paragraphs with unmatched backticks', () =>
+    Effect.gen(function* () {
+      const code = 'inside_code'
+      const sample = `before \`${code}\` after ${'`'.repeat(3)}unmatched ${'``x '.repeat(200)}done`
+      const start = performance.now()
+      const masked = yield* program.mask(sample)
+      const elapsed = performance.now() - start
+      assert.isBelow(elapsed, 1000)
+      const codeStart = sample.indexOf(code)
+      assert.isTrue(mr.has(masked, [[codeStart, codeStart + code.length - 1]]))
+      const beforeStart = sample.indexOf('before')
+      assert.isFalse(mr.has(masked, [[beforeStart, beforeStart]]))
+      const doneStart = sample.indexOf('done')
+      assert.isFalse(mr.has(masked, [[doneStart, doneStart]]))
+    }),
+  )
+
+  it.effect('renders compacted relative HUD labels, collapses duplicate siblings and faults, and tracks tentative subtrees', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const hud = program.presenters.find((presenter) => !presenter.skeleton && presenter.priority > 0 && presenter.priority < 100)
+        assert.isDefined(hud)
+        assert.isDefined(workdirKey)
+        if (hud === undefined || workdirKey === undefined) return
+        const root = yield* scratch
+        const uriBase = pathToFileURL(join(root, 'logs', 'benchmarks', '2026-12-22-baseline-very-long-name.json')).href
+        const emit = (kind: Signal['kind'], id: string, parent: string, label: string, bytes: number, detail = '') =>
+          hud
+            .observe(new Signal({ kind, id, parent, label, depth: parent === '' ? 0 : 1, bytes, detail }))
+            .pipe(within(root))
+        let captured = ''
+        const originalWrite = process.stdout.write.bind(process.stdout)
+        yield* Effect.gen(function* () {
+          yield* emit('begin', 'u', '', 'stdout', 0)
+          yield* emit('open', 'u/0', 'u', 'dev/~perf-pondering.md', 0)
+          yield* emit('open', 'u/0/1', 'u/0#0', `\`${uriBase}\``, 0)
+          yield* emit('close', 'u/0/1', 'u/0#0', `\`${uriBase}\``, 2_048)
+          yield* emit('open', 'u/0/2', 'u/0#0', `\`${uriBase}\``, 0)
+          yield* emit('close', 'u/0/2', 'u/0#0', `\`${uriBase}\``, 2_048)
+          yield* emit('close', 'u/0/99', 'u/0#0', 'tentative.md', 1_024)
+          yield* emit('close', 'u/98', 'u', 'root-tentative.md', 256)
+          yield* emit('open', 'u/0/99/1', 'u/0/99#0', 'nested-child.md', 0)
+          yield* emit('close', 'u/0/99/1', 'u/0/99#0', 'nested-child.md', 512)
+          yield* emit('open', 'u/0/5', 'u/0#0', 'a very long slashless shell command description that exceeds width', 0)
+          yield* emit('close', 'u/0/5', 'u/0#0', 'a very long slashless shell command description that exceeds width', 128)
+          yield* emit('open', 'u/0/6', 'u/0#0', 'a very long slashless shell command description that exceeds width', 0)
+          yield* emit('close', 'u/0/6', 'u/0#0', 'a very long slashless shell command description that exceeds width', 128)
+          yield* emit('open', 'u/0/3', 'u/0#0', 'missing.log', 0)
+          yield* emit('fault', 'u/0/3', 'u/0#0', 'missing.log', 0, 'not found')
+          yield* emit('open', 'u/0/4', 'u/0#0', 'missing.log', 0)
+          yield* emit('fault', 'u/0/4', 'u/0#0', 'missing.log', 0, 'not found')
+          yield* emit('close', 'u/0', 'u', 'dev/~perf-pondering.md', 4_096)
+          yield* emit('end', 'u', '', '', 9_728, '10')
+
+          process.stdout.write = (chunk: string | Uint8Array): boolean => {
+            captured += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8')
+            return true
+          }
+          try {
+            yield* hud
+              .present(
+                new Outcome({
+                  text: '',
+                  toStdout: false,
+                  report: new Report({
+                    mode: hud.name,
+                    skeleton: '',
+                    outputs: [],
+                    assets: [],
+                    chunks: [],
+                    diagnostics: [
+                      new Diagnostic({ code: 'binary', message: 'a.jfr looks binary', subject: 'a.jfr', hint: 'text only', depth: 1, feature: 'file', line: 1 }),
+                      new Diagnostic({ code: 'binary', message: 'a.jfr looks binary', subject: 'a.jfr', hint: 'text only', depth: 1, feature: 'file', line: 1 }),
+                    ],
+                    sources: 4,
+                    bytes: 9_728,
+                    chars: 9_728,
+                    lines: 10,
+                    elapsedMs: 10,
+                  }),
+                }),
+              )
+              .pipe(within(root))
+          } finally {
+            process.stdout.write = originalWrite
+          }
+        }).pipe(Effect.provide(shared(program)))
+        assert.notInclude(captured, 'file:///')
+        assert.include(captured, '2026-12-22-baseline-very-long-name.json')
+        assert.include(captured, '×2')
+        assert.include(captured, 'nested-child.md')
+        assert.include(captured, '+1 done')
+        assert.include(captured, '✖ 2')
+        assert.include(captured, 'a.jfr looks binary (×2)')
+        assert.include(captured, '10/10')
+
+        let onlyTentative = ''
+        yield* Effect.gen(function* () {
+          yield* emit('begin', 'u', '', 'stdout', 0)
+          yield* emit('open', 'u/0', 'u', 'parent.md', 0)
+          yield* emit('close', 'u/0/1', 'u/0#0', 'only-tentative.md', 512)
+          yield* emit('close', 'u/0', 'u', 'parent.md', 512)
+          yield* emit('end', 'u', '', '', 512, '5')
+          process.stdout.write = (chunk: string | Uint8Array): boolean => {
+            onlyTentative += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8')
+            return true
+          }
+          try {
+            yield* hud
+              .present(
+                new Outcome({
+                  text: '',
+                  toStdout: false,
+                  report: new Report({
+                    mode: hud.name,
+                    skeleton: '',
+                    outputs: [],
+                    assets: [],
+                    chunks: [],
+                    diagnostics: [],
+                    sources: 1,
+                    bytes: 512,
+                    chars: 512,
+                    lines: 1,
+                    elapsedMs: 5,
+                  }),
+                }),
+              )
+              .pipe(within(root))
+          } finally {
+            process.stdout.write = originalWrite
+          }
+        }).pipe(Effect.provide(shared(program)))
+        assert.include(onlyTentative, '+1 done')
+        assert.include(onlyTentative, '2/2')
       }),
     ),
   )

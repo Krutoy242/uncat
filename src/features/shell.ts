@@ -4,13 +4,12 @@
  * while also lending subprocess execution to features that need to call out
  * to the operating system.
  */
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn as spawnChild } from 'node:child_process'
 import { constants } from 'node:fs'
 import { access, stat } from 'node:fs/promises'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { platform } from 'node:process'
 import { Context, Effect, Layer, Predicate, Schema, SchemaGetter } from 'effect'
-import spawn, { SubprocessError } from 'nano-spawn'
 import { Ambient } from '../kernel/index.ts'
 import { maxBacktickRun } from '../program/grammar.ts'
 import { Body, Fault, Source, Spawned, flag, value, verbatim } from '../program/model.ts'
@@ -193,10 +192,16 @@ const resolveShell = async (): Promise<Backend> => {
   return backend
 }
 
-const bashScript = (command: string): string =>
-  platform === 'win32'
-    ? `trap 'rc=$?; printf "\\n${MARK}%s" "$(pwd -W 2>/dev/null || printf "%s" "$PWD")"; exit $rc' EXIT\n${command}`
-    : `trap 'rc=$?; printf "\\n${MARK}%s" "$PWD"; exit $rc' EXIT\n${command}`
+const BASH_BOOTSTRAP = 'set -f; _u_o=${IFS+x}; _u_i=${IFS-}; IFS=; eval ${UNCAT_SHELL_SCRIPT-}'
+
+const bashScript = (command: string): string => {
+  const restore = 'set +f; if [ -n "$_u_o" ]; then IFS=$_u_i; else unset IFS; fi; unset _u_o _u_i UNCAT_SHELL_SCRIPT'
+  const trap =
+    platform === 'win32'
+      ? `trap 'rc=$?; printf "\\n\\036%s" "$(pwd -W 2>/dev/null || printf "%s" "$PWD")"; exit $rc' EXIT`
+      : `trap 'rc=$?; printf "\\n\\036%s" "$PWD"; exit $rc' EXIT`
+  return `${restore}\n${trap}\n${command}`
+}
 
 const pwshScript = (command: string): string =>
   '[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);' +
@@ -207,20 +212,29 @@ const pwshScript = (command: string): string =>
   '$((Get-Location).ProviderPath)")};' +
   'if($LASTEXITCODE -ne 0){exit $LASTEXITCODE};if(-not $?){exit 1}'
 
-const invocation = (backend: Backend, command: string): readonly [string, ReadonlyArray<string>] => {
-  if (backend.kind === 'bash' || backend.kind === 'sh') return [backend.file, ['-c', bashScript(command)]]
+const invocation = (
+  backend: Backend,
+  command: string,
+): { readonly file: string; readonly args: ReadonlyArray<string>; readonly env?: NodeJS.ProcessEnv } => {
+  if (backend.kind === 'bash' || backend.kind === 'sh') {
+    return {
+      file: backend.file,
+      args: ['-c', BASH_BOOTSTRAP],
+      env: { ...process.env, UNCAT_SHELL_SCRIPT: bashScript(command) },
+    }
+  }
   if (backend.kind === 'pwsh')
-    return [
-      backend.file,
-      [
+    return {
+      file: backend.file,
+      args: [
         '-NoLogo',
         '-NoProfile',
         '-NonInteractive',
         '-EncodedCommand',
         Buffer.from(pwshScript(command), 'utf16le').toString('base64'),
       ],
-    ]
-  return [backend.file, ['/d', '/s', '/c', `"${command}"`]]
+    }
+  return { file: backend.file, args: ['/d', '/s', '/c', `"${command}"`] }
 }
 
 const clean = (text: string): string => text.replace(/\r\n?/g, '\n')
@@ -234,16 +248,31 @@ const msysToWindows = (path: string): string => {
 const sameCwd = (left: string, right: string): boolean =>
   platform === 'win32' ? resolve(left).toLowerCase() === resolve(right).toLowerCase() : resolve(left) === resolve(right)
 
-const settle = (stdout: string, stderr: string, exitCode: number, durationMs: number, cwd: string): Spawned => {
+const settle = (
+  stdout: string,
+  stderr: string,
+  exitCode: number,
+  durationMs: number,
+  cwd: string,
+  stdoutSkipped = 0,
+  stderrSkipped = 0,
+  stdoutSkippedAt = 0,
+  stderrSkippedAt = 0,
+): Spawned => {
   const cleanOut = clean(stdout)
   const cut = cleanOut.lastIndexOf(`\n${MARK}`)
-  if (cut === -1) return new Spawned({ stdout: cleanOut, stderr: clean(stderr), exitCode, durationMs, cwd })
+  const skipFields = {
+    ...(stdoutSkipped > 0 ? { stdoutSkipped, stdoutSkippedAt } : {}),
+    ...(stderrSkipped > 0 ? { stderrSkipped, stderrSkippedAt } : {}),
+  }
+  if (cut === -1) return new Spawned({ stdout: cleanOut, stderr: clean(stderr), exitCode, durationMs, cwd, ...skipFields })
   return new Spawned({
     stdout: cleanOut.slice(0, cut).replace(/\n$/, ''),
     stderr: clean(stderr),
     exitCode,
     durationMs,
     cwd: sameCwd(msysToWindows(cleanOut.slice(cut + 2)), cwd) ? cwd : msysToWindows(cleanOut.slice(cut + 2)),
+    ...skipFields,
   })
 }
 
@@ -264,50 +293,189 @@ const killTree = (pid: number): void => {
   }
 }
 
+class BoundedCapture {
+  private readonly headCap: number
+  private readonly tailCap: number
+  private readonly headChunks: Array<Buffer> = []
+  private readonly tailChunks: Array<Buffer> = []
+  private headBytes = 0
+  private tailBytes = 0
+  private tailStart = 0
+  private omitted = 0
+
+  constructor(maxBytes: number) {
+    const cap = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : Number.MAX_SAFE_INTEGER
+    this.headCap = Math.floor(cap / 2)
+    this.tailCap = cap - this.headCap
+  }
+
+  push(input: Buffer | string): void {
+    const chunk = typeof input === 'string' ? Buffer.from(input, 'utf8') : input
+    if (chunk.length === 0) return
+    let rest = chunk
+    if (this.headBytes < this.headCap) {
+      const take = Math.min(this.headCap - this.headBytes, rest.length)
+      this.headChunks.push(take === rest.length ? rest : rest.subarray(0, take))
+      this.headBytes += take
+      if (take === rest.length) return
+      rest = rest.subarray(take)
+    }
+    this.tailChunks.push(rest)
+    this.tailBytes += rest.length
+    while (this.tailBytes > this.tailCap && this.tailStart < this.tailChunks.length) {
+      const excess = this.tailBytes - this.tailCap
+      const first = this.tailChunks[this.tailStart]
+      if (first === undefined) break
+      if (first.length <= excess) {
+        this.tailBytes -= first.length
+        this.omitted += first.length
+        this.tailStart += 1
+      } else {
+        this.tailChunks[this.tailStart] = first.subarray(excess)
+        this.tailBytes -= excess
+        this.omitted += excess
+      }
+    }
+    if (this.tailStart > 64 && this.tailStart * 2 >= this.tailChunks.length) {
+      this.tailChunks.splice(0, this.tailStart)
+      this.tailStart = 0
+    }
+  }
+
+  finish(): { readonly text: string; readonly omitted: number; readonly omittedAt: number } {
+    const tail = this.tailStart === 0 ? this.tailChunks : this.tailChunks.slice(this.tailStart)
+    if (this.omitted === 0) {
+      return {
+        text: clean(Buffer.concat([...this.headChunks, ...tail]).toString('utf8')).replace(/\n$/, ''),
+        omitted: 0,
+        omittedAt: 0,
+      }
+    }
+    const headText = clean(Buffer.concat(this.headChunks).toString('utf8').replace(/\uFFFD+$/, ''))
+    const tailText = clean(Buffer.concat(tail).toString('utf8').replace(/^\uFFFD+/, '')).replace(/\n$/, '')
+    return { text: `${headText}\n${tailText}`, omitted: this.omitted, omittedAt: headText.length + 1 }
+  }
+}
+
+class PartialExit {
+  readonly stdout: string
+  readonly stderr: string
+  readonly durationMs: number
+  readonly stdoutSkipped: number
+  readonly stderrSkipped: number
+  readonly stdoutSkippedAt: number
+  readonly stderrSkippedAt: number
+  constructor(
+    stdout: string,
+    stderr: string,
+    durationMs: number,
+    stdoutSkipped: number,
+    stderrSkipped: number,
+    stdoutSkippedAt: number,
+    stderrSkippedAt: number,
+  ) {
+    this.stdout = stdout
+    this.stderr = stderr
+    this.durationMs = durationMs
+    this.stdoutSkipped = stdoutSkipped
+    this.stderrSkipped = stderrSkipped
+    this.stdoutSkippedAt = stdoutSkippedAt
+    this.stderrSkippedAt = stderrSkippedAt
+  }
+}
+
 class ShellPort extends Context.Service<ShellPort>()('uncat/shell/ShellPort', {
   make: Effect.sync(() => ({
-    run: (command: string, cwd: string, ms: number): Effect.Effect<Spawned, Fault> =>
+    run: (command: string, cwd: string, ms: number, maxBytes: number): Effect.Effect<Spawned, Fault> =>
       Effect.tryPromise({
         try: async (effectSignal) => {
           const backend = await resolveShell()
-          const [file, args] = invocation(backend, command)
-          const controller = new AbortController()
+          if (effectSignal.aborted) {
+            throw { cause: new Error('Command aborted'), timedOut: false }
+          }
+          const { file, args, env } = invocation(backend, command)
+          const startedAt = performance.now()
+          const stdout = new BoundedCapture(maxBytes)
+          const stderr = new BoundedCapture(maxBytes)
           let timedOut = false
+          let aborted = false
           let pid: number | undefined
+          let childRef: ReturnType<typeof spawnChild> | undefined
+          const terminate = (): void => {
+            if (pid !== undefined && pid > 0) killTree(pid)
+            childRef?.stdout?.destroy()
+            childRef?.stderr?.destroy()
+          }
           const timer = setTimeout(() => {
             timedOut = true
-            if (pid !== undefined && pid > 0) killTree(pid)
-            controller.abort()
+            terminate()
           }, ms)
           const onInterrupt = (): void => {
-            if (pid !== undefined && pid > 0) killTree(pid)
-            controller.abort()
+            aborted = true
+            terminate()
           }
-          if (effectSignal.aborted) {
-            onInterrupt()
-          } else {
-            effectSignal.addEventListener('abort', onInterrupt, { once: true })
-          }
+          effectSignal.addEventListener('abort', onInterrupt, { once: true })
           try {
-            const subprocess = spawn(file, args, {
-              cwd,
-              signal: controller.signal,
-              detached: platform !== 'win32',
-              ...(platform === 'win32' && backend.kind === 'cmd' ? { windowsVerbatimArguments: true } : {}),
-            })
-            void subprocess.nodeChildProcess.then(
-              (child) => {
+            const exit = await new Promise<{ readonly code: number | null; readonly signal: NodeJS.Signals | null }>(
+              (resolveExit, rejectExit) => {
+                const child = spawnChild(file, [...args], {
+                  cwd,
+                  detached: platform !== 'win32',
+                  ...(env === undefined ? {} : { env }),
+                  stdio: ['ignore', 'pipe', 'pipe'],
+                  windowsHide: true,
+                  ...(platform === 'win32' && backend.kind === 'cmd' ? { windowsVerbatimArguments: true } : {}),
+                })
+                childRef = child
                 pid = child.pid
-                if (controller.signal.aborted && pid !== undefined && pid > 0) killTree(pid)
+                if (timedOut || aborted) {
+                  terminate()
+                }
+                child.stdout?.on('data', (chunk: Buffer | string) => stdout.push(chunk))
+                child.stderr?.on('data', (chunk: Buffer | string) => stderr.push(chunk))
+                child.once('error', rejectExit)
+                child.once('close', (code, signal) => resolveExit({ code, signal }))
               },
-              () => {},
             )
-            const result = await subprocess
-            return settle(result.stdout, result.stderr, 0, result.durationMs, cwd)
-          } catch (error) {
-            if (!timedOut && error instanceof SubprocessError && error.exitCode !== undefined) {
-              return settle(error.stdout, error.stderr, error.exitCode, error.durationMs, cwd)
+            const durationMs = performance.now() - startedAt
+            const outDone = stdout.finish()
+            const errDone = stderr.finish()
+            if (timedOut) {
+              throw {
+                cause: new PartialExit(
+                  outDone.text,
+                  errDone.text,
+                  durationMs,
+                  outDone.omitted,
+                  errDone.omitted,
+                  outDone.omittedAt,
+                  errDone.omittedAt,
+                ),
+                timedOut: true,
+              }
             }
+            if (aborted) {
+              throw {
+                cause: new Error('Command aborted'),
+                timedOut: false,
+              }
+            }
+            if (exit.code === null) {
+              throw { cause: new Error(`terminated by signal ${exit.signal ?? 'unknown'}`), timedOut: false }
+            }
+            return settle(
+              outDone.text,
+              errDone.text,
+              exit.code,
+              durationMs,
+              cwd,
+              outDone.omitted,
+              errDone.omitted,
+              outDone.omittedAt,
+              errDone.omittedAt,
+            )
+          } catch (error) {
+            if (Predicate.isObject(error) && 'timedOut' in error && 'cause' in error) throw error
             throw { cause: error, timedOut }
           } finally {
             clearTimeout(timer)
@@ -318,17 +486,41 @@ class ShellPort extends Context.Service<ShellPort>()('uncat/shell/ShellPort', {
           const timedOut = Predicate.isObject(thrown) && 'timedOut' in thrown && thrown.timedOut === true
           const cause = Predicate.isObject(thrown) && 'cause' in thrown ? thrown.cause : thrown
           const partial =
-            timedOut && cause instanceof SubprocessError
-              ? settle(cause.stdout, cause.stderr, 124, cause.durationMs, cwd)
+            timedOut && cause instanceof PartialExit
+              ? settle(
+                  cause.stdout,
+                  cause.stderr,
+                  124,
+                  cause.durationMs,
+                  cwd,
+                  cause.stdoutSkipped,
+                  cause.stderrSkipped,
+                  cause.stdoutSkippedAt,
+                  cause.stderrSkippedAt,
+                )
               : undefined
+          const reason =
+            cause instanceof PartialExit
+              ? `timed out after ${ms} ms`
+              : cause instanceof Error
+                ? (cause.message.split('\n')[0] ?? '')
+                : String(cause)
           return new Fault({
             code: timedOut ? 'timeout' : 'spawn',
-            message: `\`${command}\` failed: ${cause instanceof Error ? (cause.message.split('\n')[0] ?? '') : String(cause)}`,
+            message: `\`${command}\` failed: ${reason}`,
             subject: command,
             hint: timedOut ? `raise --timeout above ${ms}` : 'check that the command exists',
             ...(partial === undefined
               ? {}
-              : { details: { stdout: partial.stdout, stderr: partial.stderr, durationMs: partial.durationMs } }),
+              : {
+                  details: {
+                    stdout: partial.stdout,
+                    stderr: partial.stderr,
+                    durationMs: partial.durationMs,
+                    ...((partial.stdoutSkipped ?? 0) > 0 ? { stdoutSkipped: partial.stdoutSkipped } : {}),
+                    ...((partial.stderrSkipped ?? 0) > 0 ? { stderrSkipped: partial.stderrSkipped } : {}),
+                  },
+                }),
           })
         },
       }),
@@ -379,7 +571,8 @@ export const feature: Feature = defineFeature({
       Effect.gen(function* () {
         const frame = yield* Ambient.Current
         const port = yield* requirePort(ShellPort)
-        return yield* port.run(command, frame.root, yield* timeout.read)
+        const maxBytes = yield* self.readLimit()
+        return yield* port.run(command, frame.root, yield* timeout.read, maxBytes)
       }),
     scrub: (source) => scrubStderr(base.scrub(source)),
     interpret: (node) => {
@@ -414,6 +607,9 @@ export const feature: Feature = defineFeature({
                   kind: 'stderr',
                   text: result.stderr,
                   extent: whole,
+                  ...((result.stderrSkipped ?? 0) > 0
+                    ? { skipped: result.stderrSkipped, skippedAt: result.stderrSkippedAt }
+                    : {}),
                 }),
                 result.stderr,
               )
@@ -429,6 +625,9 @@ export const feature: Feature = defineFeature({
                 kind: 'stdout',
                 text: result.stdout,
                 extent: whole,
+                ...((result.stdoutSkipped ?? 0) > 0
+                  ? { skipped: result.stdoutSkipped, skippedAt: result.stdoutSkippedAt }
+                  : {}),
               }),
             ]
           })

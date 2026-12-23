@@ -96,6 +96,8 @@ export class Program {
   declare materializeAssets: (assets: ReadonlyArray<AssetFile>) => Effect.Effect<void, Fault>
   declare reveal: (paths: ReadonlyArray<string>) => Effect.Effect<void, Fault>
   declare afterRun: (program: Program, outcome: Outcome) => Effect.Effect<void>
+  declare wrapRun: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+  declare readLimit: () => Effect.Effect<number>
   constructor(slots: Program) {
     Object.assign(this, slots)
   }
@@ -109,6 +111,11 @@ export const ActivePresenter: Context.Reference<Presenter | undefined> = Context
 export const Tentative: Context.Reference<boolean> = Context.Reference<boolean>('uncat/program/Tentative', {
   defaultValue: () => false,
 })
+
+export const UnrestrictedRead: Context.Reference<boolean> = Context.Reference<boolean>(
+  'uncat/program/UnrestrictedRead',
+  { defaultValue: () => false },
+)
 
 export const silentPresenter: Presenter = new Presenter({
   name: 'silent',
@@ -173,6 +180,8 @@ export const base = (): Program =>
     materializeAssets: () => Effect.void,
     reveal: () => Effect.void,
     afterRun: () => Effect.void,
+    wrapRun: (effect) => effect,
+    readLimit: () => Effect.succeed(Infinity),
   })
 
 export class Feature extends Ahead.FeatureSpec<Program, string, string, string, Schema.Codec<unknown, string>> {}

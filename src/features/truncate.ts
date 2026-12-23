@@ -16,27 +16,42 @@ const limit = value({
   fallback: 340_000,
 })
 
-const markerOf = (hidden: number): string => `⟪ ${hidden} chars hidden ⟫`
+const markerOf = (hidden: number, skipped = 0): string =>
+  skipped > 0
+    ? hidden > 0
+      ? `⟪ ${hidden} chars hidden, ${skipped} bytes skipped on read ⟫`
+      : `⟪ ${skipped} bytes skipped on read ⟫`
+    : `⟪ ${hidden} chars hidden ⟫`
 
-const elide = (text: string, max: number): { readonly body: string; readonly hidden: number } => {
-  const markerBytes = Buffer.byteLength(markerOf(text.length), 'utf8')
+const elide = (
+  text: string,
+  max: number,
+  skipped = 0,
+  seam?: number,
+): { readonly body: string; readonly hidden: number } => {
+  const markerBytes = Buffer.byteLength(markerOf(text.length, skipped), 'utf8')
   if (max < markerBytes) {
     const cut = utf8PrefixEnd(text, max)
     return { body: text.slice(0, cut), hidden: text.length - cut }
   }
   const budget = max - markerBytes
   const halfBytes = Math.floor(budget / 2)
-  const headCap = utf8PrefixEnd(text, halfBytes)
-  const headMin = utf8PrefixEnd(text, Math.floor(halfBytes / 2))
+  const seamOffset = seam === undefined ? undefined : Math.max(0, Math.min(text.length, seam))
+  const headCap =
+    seamOffset === undefined ? utf8PrefixEnd(text, halfBytes) : Math.min(utf8PrefixEnd(text, halfBytes), seamOffset)
+  const headMin = Math.min(utf8PrefixEnd(text, Math.floor(halfBytes / 2)), headCap)
   const breakBefore = headCap > 0 ? text.lastIndexOf('\n', headCap - 1) : -1
   const head = breakBefore >= headMin ? breakBefore + 1 : headCap
-  const tailFloor = utf8SuffixStart(text, halfBytes)
-  const tailMax = utf8SuffixStart(text, Math.floor(halfBytes / 2))
+  const tailFloor =
+    seamOffset === undefined
+      ? utf8SuffixStart(text, halfBytes)
+      : Math.max(utf8SuffixStart(text, halfBytes), seamOffset)
+  const tailMax = Math.max(utf8SuffixStart(text, Math.floor(halfBytes / 2)), tailFloor)
   const breakAfter = text.indexOf('\n', tailFloor)
   const tail = breakAfter !== -1 && breakAfter <= tailMax ? breakAfter : tailFloor
   const end = Math.max(head, tail)
   const hidden = end - head
-  return { body: `${text.slice(0, head)}${markerOf(hidden)}${text.slice(end)}`, hidden }
+  return { body: `${text.slice(0, head)}${markerOf(hidden, skipped)}${text.slice(end)}`, hidden }
 }
 
 export const feature: Feature = defineFeature({
@@ -47,9 +62,25 @@ export const feature: Feature = defineFeature({
       Effect.gen(function* () {
         const payload = yield* base.payload(source, body)
         const max = yield* limit.read
-        if (Buffer.byteLength(payload.body, 'utf8') <= max) return payload
-        const cut = elide(payload.body, max)
-        return new Payload({ attrs: payload.attrs, body: cut.body, hidden: payload.hidden + cut.hidden })
+        const skipped = source.skipped ?? 0
+        const attrs = skipped > 0 ? [...payload.attrs, ['skipped-bytes', String(skipped)] as const] : payload.attrs
+        const bodyBytes = Buffer.byteLength(payload.body, 'utf8')
+        if (skipped === 0 && bodyBytes <= max) return payload
+        if (skipped > 0 && payload.body === '') return new Payload({ ...payload, attrs })
+        if (skipped > 0) {
+          const at = Math.max(0, Math.min(payload.body.length, source.skippedAt ?? Math.floor(payload.body.length / 2)))
+          const lead = at > 0 && payload.body[at - 1] === '\n' ? '' : '\n'
+          const marker = `${lead}${markerOf(0, skipped)}\n`
+          if (bodyBytes + Buffer.byteLength(marker, 'utf8') <= max) {
+            return new Payload({
+              ...payload,
+              attrs,
+              body: `${payload.body.slice(0, at)}${marker}${payload.body.slice(at)}`,
+            })
+          }
+        }
+        const cut = elide(payload.body, max, skipped, source.skippedAt)
+        return new Payload({ attrs, body: cut.body, hidden: payload.hidden + cut.hidden })
       }),
   }),
 })
